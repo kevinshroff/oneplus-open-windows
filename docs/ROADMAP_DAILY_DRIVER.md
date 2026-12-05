@@ -54,3 +54,15 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
   2. **Closed-loop `TSENS` thermal ceiling (`open_cpu_gov.c`):** Read SM8550 on-die `TSENS` sensors (`0x0C263000` / `0x0C265000`) every 500 ms and smoothly step down `MaxIdx` for Gold/Prime clusters above `65°C / 75°C` so background tasks (Windows Update, Chrome tabs) can never make the device arbitrarily hot.
   3. **ACPI `_LPI` Cluster/System C3 Power Collapse:** Add ARM PSCI `_LPI` C1 (WFI), C2 (Core Retention), and C3 (Cluster/System Power Collapse) tables in UEFI/ACPI so idle power drops from `2.7 W` toward native ARM64 laptop levels (`< 1.0 W`).
   4. **Electrical Cover-Panel Power-Off & Screen-Off Lifecycle:** Power down the cover panel rails/DSI link (not just black pixels) and wire the physical power button + display timeout to full DSI/panel sleep (`DCS 0x28` + `0x10`).
+
+---
+
+## 6. Sleep / Modern Standby (S0ix + Power-Button Sleep/Wake)
+
+- **Current state:** Display auto-off turns off inner-panel backlight (`DCS 0x51 = 0`, saving ~0.36 W), and the physical power-button hardware reader exists, but full display sleep/wake (`DCS 0x28`/`0x10` → `0x11`/`0x29`), electrical panel-off, and Modern Standby (`S0ix` / DRIPS) are not yet wired.
+- **Concrete path:**
+  1. **Power-Button Sleep/Wake (`OpenButtons` + `topazgpu-opt2`):** Wire physical power-button press to Windows `HID_USAGE_GENERIC_SYSCTL_SLEEP` / display-off, and verify clean second-press wake without losing DWM or touch.
+  2. **True OLED/DSI Sleep (`disp.c`):** On display-off (`DxgkDdiSetPowerState` -> `PowerDeviceD3`), send MIPI DCS `0x28` (Display Off) + `0x10` (Enter Sleep Mode), park the MDP autorefresh/vsync timer, and on `PowerDeviceD0` send `0x11` (Sleep Out) + `0x29` (Display On) + restore brightness.
+  3. **Subsystem Quiesce on Standby:** Pause `OpenAudio` stream / put TFA9873 amps into `PWDN=1` (`0x00=0x4299`), park `OpenCpuGov` & GPU DCVS timers, and put Goodix touch + WCN7850 Wi-Fi into low-power D3 / wake-armed state.
+  4. **Modern Standby (`S0ix` / DRIPS):** Enable ACPI `FADT.LOW_POWER_S0_IDLE_CAPABLE` + `_LPI` C3 cluster/system power collapse so Windows enters true DRIPS with minimal overnight battery drain.
+
