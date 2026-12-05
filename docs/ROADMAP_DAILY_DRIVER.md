@@ -27,9 +27,9 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 ## 3. Bluetooth (WCN7850)
 
-- **Current state:** WCN7850 Wi-Fi 7 (`802.11ax`) is already working cleanly with `OpenWcnSleepClk.sys` supplying the PMK8550 GPIO3 32.768 kHz `sleep_clk` (which is shared with the WCN7850 Bluetooth core!).
+- **Current state:** WCN7850 Wi-Fi 7 (`802.11ax`) is already working cleanly with `OpenWcnSleepClk.sys` supplying the PMK8550 GPIO3 32.768 kHz `sleep_clk` (which is shared with the WCN7850 Bluetooth core!). `drivers/bluetooth/OpenBtUart/OpenBtUart.asl` is authored and `iasl`-verified (0 errors/warnings/remarks) exposing `UR14` (`0x00898000`, GIC SPI 461 -> GSIV `0x01ED`) + `BTH0` (`UARTSerialBusV2`).
 - **Concrete path:**
-  1. **Stock DT hardware:** `qupv3_se14_4uart` (`qcom,qup_uart@0x00898000`, QUPv3 SE14 4-wire UART with RTS/CTS) + `bluetooth: bt-qca-converged` (`qcom,bt-en-gpio`) + shared WCN7850 VREG rails and PMK8550 GPIO3 32.768 kHz `sleep_clk` (already driven by `OpenWcnSleepClk.sys`).
+  1. **Stock DT hardware:** `qupv3_se14_4uart` (`serial@898000`, QUPv3 Wrap2 SE6 4-wire UART with RTS/CTS, GIC SPI 461, `GCC_QUPV3_WRAP2_S6_CLK`) + `bluetooth: bt-qca-converged` (`bt_kiwi`, `BT_EN` = TLMM GPIO 81, `WL_EN` = GPIO 80, `SW_CTRL` = GPIO 82) + shared WCN7850 VREG rails (`L15B`/`S4E`/`S4G`/`S6G`) and PMK8550 GPIO3 32.768 kHz `sleep_clk` (already driven by `OpenWcnSleepClk.sys`).
   2. Implement a minimal HCI-UART bring-up helper (or ACPI `UART` + `BTH0` node for Windows inbox `SerialHci` / `BthMini` / Qualcomm `qcabt` driver) that pulses `BT_EN`, negotiates H4 baudrate (`115200 -> 3.2 Mbps`), downloads WCN7850 Bluetooth firmware (`hpbtfw21.tlv`) and NVM (`hpnv21.bin`), and hands off the H4 transport to the Windows Bluetooth stack.
   3. Verify Bluetooth discovery, A2DP audio sink pairing, and BLE HID mouse/keyboard input.
 
@@ -48,7 +48,10 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 ## 5. Native ARM64 Battery Life & Cool Thermals (No Arbitrarily Getting Hot)
 
-- **Current state (`docs/POWER.md`):** Display-off idle is **~2.7 W**; `OpenCpuGov` v2 scales SM8550 EPSS clocks down to `307/499/595 MHz` at idle and GPU parks at `124.8 MHz`.
+- **Current state (`docs/POWER.md`):** Display-off idle is **~2.7 W**; `OpenCpuGov` v2 scales SM8550 EPSS clocks down to `307/499/595 MHz` at idle and GPU parks at `124.8 MHz`. Offline-verified artifacts ready for staged `Start=3` live testing:
+  - `drivers/power/OpenCpuPerf/open_cpu_gov.c` (v3.1, compiled & signed): gated sustained-animation UI boost (`>= 2` consecutive 20 ms flip ticks) + opt-in `TSENS0` ceiling (`ThermalCap=0` default until `0x0C263000` is safely probed live).
+  - `drivers/gpu/topazgpu-opt2/kmd/a740_wddm_bridge.c` + `disp.c` (compiled): gated GPU 680 MHz flip-boost on sustained high-rate flips (`>= 45 fps`), keeping idle and 24/30 fps video on natural busy-scaled clocks.
+  - `drivers/power/OpenPowerLpi/OpenPowerLpi.asl` (`iasl` 0 errors/warnings/remarks): exact SM8550 PSCI `_LPI` hierarchy from `sm8550.dtsi` (`C1 WFI`, `C2 0x40000004`, `C3 0x41000044`, `DRIPS 0x4100C344`).
 - **Concrete power & thermal wins (targeting `< 1.0 W` idle and cool sustained operation):**
   1. **Stop `OpenUiActivity` over-boosting (`open_cpu_gov.c` & `a740_wddm_bridge.c`):** Currently *any* DWM flip (blinking cursor, 24/30 fps video, subtle web animation) holds CPU clusters at `1.3 / 2.2 / 2.4 GHz` and GPU at `615 MHz` for 200 ms. Gate UI boost on **actual input activity (touch/HID) or sustained high-rate flips (`>= 45 fps`)**, and let low-rate video playback stay on normal load-based DCVS (`124–315 MHz`).
   2. **Closed-loop `TSENS` thermal ceiling (`open_cpu_gov.c`):** Read SM8550 on-die `TSENS` sensors (`0x0C263000` / `0x0C265000`) every 500 ms and smoothly step down `MaxIdx` for Gold/Prime clusters above `65°C / 75°C` so background tasks (Windows Update, Chrome tabs) can never make the device arbitrarily hot.
@@ -59,7 +62,10 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 ## 6. Sleep / Modern Standby (S0ix + Power-Button Sleep/Wake)
 
-- **Current state:** Display auto-off turns off inner-panel backlight (`DCS 0x51 = 0`, saving ~0.36 W), and the physical power-button hardware reader exists, but full display sleep/wake (`DCS 0x28`/`0x10` → `0x11`/`0x29`), electrical panel-off, and Modern Standby (`S0ix` / DRIPS) are not yet wired.
+- **Current state:** Display auto-off turns off inner-panel backlight (`DCS 0x51 = 0`, saving ~0.36 W). Offline-verified artifacts ready for live testing:
+  - `drivers/gpu/topazgpu-opt2/kmd/disp.c` (compiled): opt-in (`C:\topaz\panel.dcs_sleep`) true MIPI DCS `0x28/0x10 -> 0x11/0x29` OLED panel sleep/wake in `BlPanel()`.
+  - `drivers/audio/OpenAudio/open_audio.cpp` (v1.0.0.14, compiled & signed): `IPowerNotify::PowerChangeNotify` powers down all 3 TFA9873 amps (`PWDN=1`, `0x00=0x4299`) on D3 sleep and restores (`0x4298`) on D0 wake.
+  - `drivers/power/OpenPowerLpi/OpenPowerLpi.asl` (`iasl`-verified): SM8550 `SYSM/CLUS/CPU0..7` `_LPI` DRIPS hierarchy (`0x4100C344`).
 - **Concrete path:**
   1. **Power-Button Sleep/Wake (`OpenButtons` + `topazgpu-opt2`):** Wire physical power-button press to Windows `HID_USAGE_GENERIC_SYSCTL_SLEEP` / display-off, and verify clean second-press wake without losing DWM or touch.
   2. **True OLED/DSI Sleep (`disp.c`):** On display-off (`DxgkDdiSetPowerState` -> `PowerDeviceD3`), send MIPI DCS `0x28` (Display Off) + `0x10` (Enter Sleep Mode), park the MDP autorefresh/vsync timer, and on `PowerDeviceD0` send `0x11` (Sleep Out) + `0x29` (Display On) + restore brightness.
