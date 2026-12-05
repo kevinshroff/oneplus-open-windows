@@ -20,10 +20,20 @@
  * Parameters (service key\Parameters, read at start): Disable (1 = do nothing), MaxIdx0/1/2 (cap per
  * domain, default = top of table), PeriodMs (default 40). Logs to C:\topaz\cpugov.log every 30 s.
  */
+/* v3 (cool thermals & smart UI boost):
+ *  - Gate UI boost on >= 2 consecutive 20 ms ticks with flips (sustained >= 50 fps animation/scroll),
+ *    so blinking carets and 24/30 fps video do not hold all 3 clusters at 1.3/2.2/2.4 GHz.
+ *  - Closed-loop SM8550 TSENS0 (0x0C263000) thermal ceiling (Parameter ThermalCap=1 default):
+ *    samples on-die CPU sensors every 1 s; above 75 C caps Gold/Prime to <= 1.8/2.0 GHz and pauses UI boost,
+ *    above 85 C caps to <= 1.3 GHz, releasing below 68 C. Prevents arbitrary overheating under background load.
+ */
 #include <ntddk.h>
 #include <ntstrsafe.h>
 
 #define EPSS0_PA   0x17D91000ULL
+#define TSENS0_PA  0x0C263000ULL
+#define TSENS_S0   0x0A0u
+#define TSENS_CNT  16u
 #define XO_KHZ     19200u
 #define LUT_MAX    40
 #define NDOM       3
@@ -54,6 +64,10 @@ static KEVENT g_Stop;
 static PKTHREAD g_Thread;
 static ULONG g_PeriodMs = 20;
 static ULONG g_UiBoost = 1;
+static ULONG g_ThermalCap = 1;
+static volatile UCHAR *g_Tsens0;
+static LONG  g_LastMaxDeciC;
+static ULONG g_ThermLevel;   /* 0=cool, 1=warm(>=75C), 2=hot(>=85C) */
 static PKEVENT g_UiEv;
 static HANDLE g_UiEvH;
 static PEX_TIMER g_Tick;
@@ -144,11 +158,34 @@ static VOID LogStats(ULONG64 Samples)
     UNREFERENCED_PARAMETER(Samples);
 }
 
+static LONG ReadTsensMaxDeciC(VOID)
+{
+    LONG maxT = 0;
+    ULONG s;
+    if (!g_Tsens0) return 0;
+    for (s = 0; s < TSENS_CNT; s++) {
+        ULONG v = Rd(g_Tsens0, TSENS_S0 + s * 4u);
+        if (v & 0x00200000u) {
+            LONG t = (LONG)(v & 0x0FFFu);
+            if (t & 0x0800) t |= ~0x0FFF; /* sign-extend 12-bit decidegrees C */
+            if (t >= 150 && t <= 1150 && t > maxT) maxT = t;
+        }
+    }
+    return maxT;
+}
+
+static ULONG CapIdxForKhz(const DOM *d, ULONG maxKhz)
+{
+    ULONG idx = 0;
+    while (idx + 1 < d->Rows && d->Khz[idx + 1] <= maxKhz) idx++;
+    return idx < d->MaxIdx ? idx : d->MaxIdx;
+}
+
 static KSTART_ROUTINE GovThread;
 static VOID GovThread(PVOID Ctx)
 {
     SPPI prev[NCPU], cur[NCPU];
-    ULONG ret, i, k, boostLeft = 0;
+    ULONG ret, i, k, boostLeft = 0, uiStreak = 0;
     ULONG64 n = 0;
     LARGE_INTEGER dt;
     PVOID objs[2];
@@ -166,15 +203,31 @@ static VOID GovThread(PVOID Ctx)
         }
         if (!NT_SUCCESS(ZwQuerySystemInformation(SystemProcessorPerformanceInformation, cur, sizeof(cur), &ret)))
             continue;
-        if (g_UiEv && KeReadStateEvent(g_UiEv)) {          /* frames were flipped since the last tick */
+        /* Sample TSENS0 every ~1 second for closed-loop thermal ceiling */
+        if (g_ThermalCap && g_Tsens0 && (n % (1000 / g_PeriodMs)) == 0) {
+            LONG t = ReadTsensMaxDeciC();
+            if (t > 0) {
+                g_LastMaxDeciC = t;
+                if (t >= 850)      g_ThermLevel = 2;
+                else if (t >= 750) g_ThermLevel = (g_ThermLevel < 1) ? 1 : g_ThermLevel;
+                else if (t <= 680) g_ThermLevel = 0;
+            }
+        }
+        /* Smart UI boost: require >= 2 consecutive flip ticks (>= 50 fps) and cool thermals */
+        if (g_UiEv && KeReadStateEvent(g_UiEv)) {
             KeClearEvent(g_UiEv);
-            boostLeft = 200 / g_PeriodMs;
-        } else if (boostLeft) {
-            boostLeft--;
+            if (uiStreak < 10) uiStreak++;
+            if (uiStreak >= 2 && g_ThermLevel == 0) boostLeft = 200 / g_PeriodMs;
+        } else {
+            uiStreak = 0;
+            if (boostLeft) boostLeft--;
         }
         if (boostLeft) g_BoostTicks++;
         for (k = 0; k < NDOM; k++) {
             DOM *d = &g_Dom[k];
+            ULONG effMax = d->MaxIdx;
+            if (g_ThermLevel == 1 && k >= 1) effMax = CapIdxForKhz(d, (k == 1) ? 1800000u : 2000000u);
+            else if (g_ThermLevel == 2 && k >= 1) effMax = CapIdxForKhz(d, 1300000u);
             ULONG busyPm = 0, target, idx;   /* busiest CPU of the cluster, per mille */
             for (i = d->FirstCpu; i <= d->LastCpu && i < NCPU; i++) {
                 LONG64 tot = (cur[i].KernelTime.QuadPart - prev[i].KernelTime.QuadPart) +
@@ -186,14 +239,15 @@ static VOID GovThread(PVOID Ctx)
                 }
             }
             target = (ULONG)((ULONG64)d->Khz[d->Cur] * busyPm * 7 / 5000);   /* 1.4 x f_cur x busy */
-            if (boostLeft && target < g_BoostKhz[k]) target = g_BoostKhz[k];  /* UI is animating */
-            for (idx = 0; idx < d->MaxIdx && d->Khz[idx] < target; idx++) {}
-            if (busyPm >= 750) idx = d->MaxIdx;                               /* saturated: go straight to the cap */
+            if (boostLeft && target < g_BoostKhz[k]) target = g_BoostKhz[k];  /* sustained UI animation */
+            for (idx = 0; idx < effMax && d->Khz[idx] < target; idx++) {}
+            if (busyPm >= 750) idx = effMax;                                  /* saturated: go to thermal-safe cap */
+            if (idx > effMax) idx = effMax;
             if (idx > d->Cur) {
                 d->DownVotes = 0;
                 SetIdx(d, idx);
             } else if (idx < d->Cur) {
-                if (++d->DownVotes >= 3) { d->DownVotes = 0; SetIdx(d, idx); }
+                if (++d->DownVotes >= 3 || idx == effMax) { d->DownVotes = 0; SetIdx(d, idx); }
             } else {
                 d->DownVotes = 0;
             }
@@ -221,6 +275,7 @@ static VOID Unload(PDRIVER_OBJECT DriverObject)
             MmUnmapIoSpace((PVOID)g_Dom[k].Regs, 0x1000);
         }
     }
+    if (g_Tsens0) { MmUnmapIoSpace((PVOID)g_Tsens0, 0x1000); g_Tsens0 = NULL; }
     if (g_UiEvH) ZwClose(g_UiEvH);
     Log("unloaded: all domains back at their cap\n");
     if (g_Log) ZwClose(g_Log);
@@ -243,6 +298,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     g_PeriodMs = QueryDword(RegistryPath, L"PeriodMs", 20);
     if (g_PeriodMs < 10 || g_PeriodMs > 1000) g_PeriodMs = 20;
     g_UiBoost = QueryDword(RegistryPath, L"UiBoost", 1);
+    g_ThermalCap = QueryDword(RegistryPath, L"ThermalCap", 1);
+    if (g_ThermalCap) {
+        PHYSICAL_ADDRESS tpa;
+        tpa.QuadPart = TSENS0_PA;
+        g_Tsens0 = (volatile UCHAR *)MmMapIoSpaceEx(tpa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    }
     if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) != NCPU) {
         Log("unexpected processor count %u - not starting\n", KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS));
         if (g_Log) ZwClose(g_Log);
@@ -285,11 +346,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&g_Thread, NULL);
     ZwClose(th);
     DriverObject->DriverUnload = Unload;
-    Log("governor v2 running, period %u ms (%s tick), ui boost %s\n", g_PeriodMs, g_Tick ? "high-res" : "kernel-wait",
-        g_UiEv ? "on" : "off");
+    Log("governor v3 running, period %u ms (%s tick), ui boost %s (gated >=2 ticks), thermal cap %s\n",
+        g_PeriodMs, g_Tick ? "high-res" : "kernel-wait", g_UiEv ? "on" : "off", g_Tsens0 ? "on" : "off");
     return STATUS_SUCCESS;
 fail:
     if (g_Tick) { ExDeleteTimer(g_Tick, TRUE, FALSE, NULL); g_Tick = NULL; }
+    if (g_Tsens0) { MmUnmapIoSpace((PVOID)g_Tsens0, 0x1000); g_Tsens0 = NULL; }
     if (g_UiEvH) { ZwClose(g_UiEvH); g_UiEvH = NULL; }
     for (k = 0; k < NDOM; k++) if (g_Dom[k].Regs) MmUnmapIoSpace((PVOID)g_Dom[k].Regs, 0x1000);
     if (g_Log) ZwClose(g_Log);
