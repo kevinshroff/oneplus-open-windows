@@ -428,15 +428,15 @@ static void OpenAudioWorker(PVOID Context) {
                     KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
                     ULONG bps = (g_Eng.BitsPerSample == 16u) ? 16u : 32u;
                     ULONG srcBytes = (bps == 16u) ? (AUD_PERIOD_BYTES / 2u) : AUD_PERIOD_BYTES;
-                    if (g_Eng.RingVA && g_Eng.RingSize >= srcBytes) {
+                    if (g_Eng.RingVA && g_Eng.RingSize >= 8u) {
                         ULONG pos = g_Eng.PlayPos % g_Eng.RingSize;
-                        ULONG first = g_Eng.RingSize - pos;
                         if (bps == 32u) {
-                            if (first >= AUD_PERIOD_BYTES) {
-                                RtlCopyMemory(subReq->Pcm, g_Eng.RingVA + pos, AUD_PERIOD_BYTES);
-                            } else {
-                                RtlCopyMemory(subReq->Pcm, g_Eng.RingVA + pos, first);
-                                RtlCopyMemory(subReq->Pcm + first, g_Eng.RingVA, AUD_PERIOD_BYTES - first);
+                            ULONG rem = AUD_PERIOD_BYTES, dstOff = 0, cur = pos;
+                            while (rem > 0) {
+                                ULONG chunk = g_Eng.RingSize - cur;
+                                if (chunk > rem) chunk = rem;
+                                RtlCopyMemory(subReq->Pcm + dstOff, g_Eng.RingVA + cur, chunk);
+                                dstOff += chunk; rem -= chunk; cur = (cur + chunk) % g_Eng.RingSize;
                             }
                         } else {
                             /* Expand 16-bit signed stereo (1920 B = 960 samples) -> 32-bit signed stereo (3840 B) */
@@ -453,7 +453,7 @@ static void OpenAudioWorker(PVOID Context) {
                         g_Eng.PlayPos = newPos;
                         if (g_Eng.NotifEvent && g_Eng.NotifCount > 0) {
                             ULONG seg = g_Eng.RingSize / g_Eng.NotifCount;
-                            if (seg > 0 && ((oldPos / seg) != (newPos / seg) || newPos < oldPos)) {
+                            if (seg == 0 || srcBytes >= seg || (oldPos / seg) != (newPos / seg) || newPos < oldPos) {
                                 evToSignal = g_Eng.NotifEvent;
                             }
                         }
@@ -637,14 +637,14 @@ public:
         return r;
     }
     STDMETHODIMP GetDescription(PPCFILTER_DESCRIPTOR *Desc) override { *Desc = &g_TopoFilter; return STATUS_SUCCESS; }
-    STDMETHODIMP DataRangeIntersection(ULONG, PKSDATARANGE, PKSDATARANGE, ULONG, PVOID, PULONG) override { return STATUS_NO_MATCH; }
+    STDMETHODIMP DataRangeIntersection(ULONG, PKSDATARANGE, PKSDATARANGE, ULONG, PVOID, PULONG) override { return STATUS_NOT_IMPLEMENTED; }
     STDMETHODIMP Init(PUNKNOWN, PRESOURCELIST, PPORTTOPOLOGY) override { return STATUS_SUCCESS; }
 };
 
 /* ============================================================================
  * WAVERT STREAM + MINIPORT (48 kHz 32-bit Stereo PCM)
  * ============================================================================ */
-static KSDATARANGE_AUDIO g_WavePcmRange = {
+static KSDATARANGE_AUDIO g_WavePcmRange16 = {
     {
         sizeof(KSDATARANGE_AUDIO), 0, 0, 0,
         STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
@@ -653,10 +653,19 @@ static KSDATARANGE_AUDIO g_WavePcmRange = {
     },
     2, 16, 16, 48000, 48000
 };
-static PKSDATARANGE g_WaveHostRanges[] = { (PKSDATARANGE)&g_WavePcmRange };
+static KSDATARANGE_AUDIO g_WavePcmRange32 = {
+    {
+        sizeof(KSDATARANGE_AUDIO), 0, 0, 0,
+        STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
+        STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
+        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)
+    },
+    2, 32, 32, 48000, 48000
+};
+static PKSDATARANGE g_WaveHostRanges[] = { (PKSDATARANGE)&g_WavePcmRange16, (PKSDATARANGE)&g_WavePcmRange32 };
 
 static PCPIN_DESCRIPTOR g_WavePins[] = {
-    { 1, 1, 0, NULL, { 0, NULL, 0, NULL, 1, g_WaveHostRanges,   KSPIN_DATAFLOW_IN,  KSPIN_COMMUNICATION_SINK, &KSCATEGORY_AUDIO, NULL, 0 } },
+    { 1, 1, 0, NULL, { 0, NULL, 0, NULL, 2, g_WaveHostRanges,   KSPIN_DATAFLOW_IN,  KSPIN_COMMUNICATION_SINK, &KSCATEGORY_AUDIO, NULL, 0 } },
     { 0, 0, 0, NULL, { 0, NULL, 0, NULL, 1, g_TopoBridgeRanges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, NULL, 0 } }
 };
 static PCNODE_DESCRIPTOR g_WaveNodes[] = {
@@ -677,12 +686,16 @@ static PCFILTER_DESCRIPTOR g_WaveFilter = {
 };
 
 class COpenWaveStream : public IMiniportWaveRTStreamNotification {
-    LONG   m_Ref;
-    PUCHAR m_BufVA;
-    ULONG  m_BufSize;
-    PMDL   m_Mdl;
+    LONG               m_Ref;
+    PPORTWAVERTSTREAM  m_PortStream;
+    PUCHAR             m_BufVA;
+    ULONG              m_BufSize;
+    PMDL               m_Mdl;
 public:
-    COpenWaveStream() : m_Ref(1), m_BufVA(NULL), m_BufSize(0), m_Mdl(NULL) {}
+    COpenWaveStream(PPORTWAVERTSTREAM PortStream)
+        : m_Ref(1), m_PortStream(PortStream), m_BufVA(NULL), m_BufSize(0), m_Mdl(NULL) {
+        if (m_PortStream) m_PortStream->AddRef();
+    }
     STDMETHODIMP QueryInterface(REFIID iid, PVOID *ppv) override {
         if (!ppv) return STATUS_INVALID_PARAMETER;
         if (IsEqualGUIDAligned(iid, IID_IUnknown) ||
@@ -704,6 +717,7 @@ public:
             g_Eng.Running = 0;
             if (g_Eng.RingVA == m_BufVA) { g_Eng.RingVA = NULL; g_Eng.RingSize = 0; g_Eng.NotifEvent = NULL; }
             KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+            if (m_PortStream) { m_PortStream->Release(); m_PortStream = NULL; }
             ExFreePoolWithTag(this, 'tsWO');
         }
         return r;
@@ -752,19 +766,23 @@ public:
         return AllocateBufferWithNotification(0, ReqSize, Mdl, ActualSize, Offset, CacheType);
     }
     STDMETHODIMP AllocateBufferWithNotification(ULONG NotifCount, ULONG ReqSize, PMDL *Mdl, ULONG *ActualSize, ULONG *Offset, MEMORY_CACHING_TYPE *CacheType) override {
-        if (!Mdl || !ActualSize || !Offset || !CacheType) return STATUS_INVALID_PARAMETER;
-        ULONG period = (g_Eng.BitsPerSample == 16u) ? (AUD_PERIOD_BYTES / 2u) : AUD_PERIOD_BYTES;
-        ULONG sz = ((ReqSize + period - 1u) / period) * period;
-        if (sz < period * 2u) sz = period * 2u;
-        if (sz > period * 40u) sz = period * 40u;
-        if (NotifCount == 2u && ((sz / period) & 1u)) sz += period;
+        if (!Mdl || !ActualSize || !Offset || !CacheType || !m_PortStream) return STATUS_INVALID_PARAMETER;
+        ULONG frameBytes = (g_Eng.BitsPerSample == 16u) ? 4u : 8u;
+        ULONG align = (NotifCount > 1u) ? (frameBytes * NotifCount) : frameBytes;
+        ULONG sz = (ReqSize / align) * align;
+        if (sz < align) sz = align;
+        if (sz > AUD_PERIOD_BYTES * 40u) sz = (AUD_PERIOD_BYTES * 40u / align) * align;
 
-        PUCHAR va = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, sz, 'fbAO');
-        if (!va) return STATUS_INSUFFICIENT_RESOURCES;
+        PHYSICAL_ADDRESS highAddr;
+        highAddr.QuadPart = 0xFFFFFFFFFFFFFFFFULL;
+        PMDL mdl = m_PortStream->AllocatePagesForMdl(highAddr, sz);
+        if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
+        PUCHAR va = (PUCHAR)m_PortStream->MapAllocatedPages(mdl, MmCached);
+        if (!va) {
+            m_PortStream->FreePagesFromMdl(mdl);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         RtlZeroMemory(va, sz);
-        PMDL mdl = IoAllocateMdl(va, sz, FALSE, FALSE, NULL);
-        if (!mdl) { ExFreePoolWithTag(va, 'fbAO'); return STATUS_INSUFFICIENT_RESOURCES; }
-        MmBuildMdlForNonPagedPool(mdl);
 
         m_BufVA = va; m_BufSize = sz; m_Mdl = mdl;
         KIRQL oldIrql;
@@ -782,9 +800,11 @@ public:
         g_Eng.Running = 0;
         if (g_Eng.RingVA == m_BufVA) { g_Eng.RingVA = NULL; g_Eng.RingSize = 0; g_Eng.NotifEvent = NULL; }
         KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
-        if (Mdl) IoFreeMdl(Mdl);
-        if (m_BufVA) { ExFreePoolWithTag(m_BufVA, 'fbAO'); m_BufVA = NULL; }
-        m_Mdl = NULL; m_BufSize = 0;
+        if (m_PortStream) {
+            if (m_BufVA && Mdl) m_PortStream->UnmapAllocatedPages(m_BufVA, Mdl);
+            if (Mdl) m_PortStream->FreePagesFromMdl(Mdl);
+        }
+        m_BufVA = NULL; m_Mdl = NULL; m_BufSize = 0;
     }
     STDMETHODIMP_(VOID) FreeBufferWithNotification(PMDL Mdl, ULONG Size) override { FreeAudioBuffer(Mdl, Size); }
     STDMETHODIMP_(VOID) GetHWLatency(PKSRTAUDIO_HWLATENCY Lat) override {
@@ -829,38 +849,15 @@ public:
         return r;
     }
     STDMETHODIMP GetDescription(PPCFILTER_DESCRIPTOR *Desc) override { *Desc = &g_WaveFilter; return STATUS_SUCCESS; }
-    STDMETHODIMP DataRangeIntersection(ULONG PinId, PKSDATARANGE ClientRange, PKSDATARANGE MyRange, ULONG OutLen, PVOID Resultant, PULONG ResultLen) override {
-        UNREFERENCED_PARAMETER(MyRange);
-        if (PinId != 0) return STATUS_NO_MATCH;
-        if (ClientRange && ClientRange->FormatSize >= sizeof(KSDATARANGE_AUDIO)) {
-            PKSDATARANGE_AUDIO ca = (PKSDATARANGE_AUDIO)ClientRange;
-            if (ca->MinimumBitsPerSample > 16u || ca->MaximumBitsPerSample < 16u) return STATUS_NO_MATCH;
-            if (ca->MinimumSampleFrequency > 48000u || ca->MaximumSampleFrequency < 48000u) return STATUS_NO_MATCH;
-            if (ca->MaximumChannels < 2u) return STATUS_NO_MATCH;
-        }
-        *ResultLen = sizeof(KSDATAFORMAT_WAVEFORMATEX);
-        if (OutLen == 0) return STATUS_BUFFER_OVERFLOW;
-        if (OutLen < sizeof(KSDATAFORMAT_WAVEFORMATEX)) return STATUS_BUFFER_TOO_SMALL;
-        PKSDATAFORMAT_WAVEFORMATEX fmt = (PKSDATAFORMAT_WAVEFORMATEX)Resultant;
-        RtlZeroMemory(fmt, sizeof(*fmt));
-        fmt->DataFormat.FormatSize  = sizeof(KSDATAFORMAT_WAVEFORMATEX);
-        fmt->DataFormat.MajorFormat = KSDATAFORMAT_TYPE_AUDIO;
-        fmt->DataFormat.SubFormat   = KSDATAFORMAT_SUBTYPE_PCM;
-        fmt->DataFormat.Specifier   = KSDATAFORMAT_SPECIFIER_WAVEFORMATEX;
-        fmt->WaveFormatEx.wFormatTag      = WAVE_FORMAT_PCM;
-        fmt->WaveFormatEx.nChannels       = 2;
-        fmt->WaveFormatEx.nSamplesPerSec  = 48000;
-        fmt->WaveFormatEx.wBitsPerSample  = 16;
-        fmt->WaveFormatEx.nBlockAlign     = 4;
-        fmt->WaveFormatEx.nAvgBytesPerSec = 48000 * 4;
-        return STATUS_SUCCESS;
+    STDMETHODIMP DataRangeIntersection(ULONG, PKSDATARANGE, PKSDATARANGE, ULONG, PVOID, PULONG) override {
+        return STATUS_NOT_IMPLEMENTED; /* Let PortCls perform standard KSDATARANGE_AUDIO intersection */
     }
     STDMETHODIMP Init(PUNKNOWN, PRESOURCELIST, PPORTWAVERT) override { return STATUS_SUCCESS; }
-    STDMETHODIMP NewStream(PMINIPORTWAVERTSTREAM *Stream, PPORTWAVERTSTREAM, ULONG, BOOLEAN Capture, PKSDATAFORMAT Format) override {
+    STDMETHODIMP NewStream(PMINIPORTWAVERTSTREAM *Stream, PPORTWAVERTSTREAM PortStream, ULONG, BOOLEAN Capture, PKSDATAFORMAT Format) override {
         if (Capture) return STATUS_NOT_SUPPORTED;
         PVOID mem = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(COpenWaveStream), 'tsWO');
         if (!mem) return STATUS_INSUFFICIENT_RESOURCES;
-        COpenWaveStream *st = new(mem) COpenWaveStream();
+        COpenWaveStream *st = new(mem) COpenWaveStream(PortStream);
         st->SetFormat(Format);
         *Stream = (PMINIPORTWAVERTSTREAM)st;
         return STATUS_SUCCESS;
