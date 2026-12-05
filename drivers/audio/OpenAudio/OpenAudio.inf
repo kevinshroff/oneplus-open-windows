@@ -1,0 +1,87 @@
+[Version]
+Signature="$Windows NT$"
+Class=MEDIA
+ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=OpenAudio.cat
+DriverVer=12/05/2026,1.0.0.8
+PnpLockdown=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+OpenAudio.sys=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[Manufacturer]
+%ProviderName%=OpenAudio,NTARM64
+
+[OpenAudio.NTARM64]
+%DeviceDesc%=OpenAudio_Install,ROOT\OPENAUDIO
+
+[OpenAudio_Install.NT]
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration,WDMAUDIO.Registration
+CopyFiles=OpenAudio_CopyFiles
+AddReg=OpenAudio_AddReg
+
+[OpenAudio_CopyFiles]
+OpenAudio.sys
+
+[OpenAudio_AddReg]
+HKR,,AssociatedFilters,,"wdmaud,redbook"
+HKR,,Driver,,OpenAudio.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%DeviceDesc%
+
+[OpenAudio_Install.NT.Interfaces]
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Wave%,OpenAudio.I.Wave
+AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Wave%,OpenAudio.I.Wave
+AddInterface=%KSCATEGORY_REALTIME%,%KSNAME_Wave%,OpenAudio.I.Wave
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Topo%,OpenAudio.I.Topo
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_Topo%,OpenAudio.I.Topo
+
+[OpenAudio.I.Wave]
+AddReg=OpenAudio.I.Wave.AddReg
+
+[OpenAudio.I.Wave.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%WaveFriendlyName%
+
+[OpenAudio.I.Topo]
+AddReg=OpenAudio.I.Topo.AddReg
+
+[OpenAudio.I.Topo.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TopoFriendlyName%
+
+[OpenAudio_Install.NT.Services]
+AddService=OpenAudio,0x00000002,OpenAudio_Service
+
+[OpenAudio_Service]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\OpenAudio.sys
+
+[Strings]
+ProviderName="OnePlus Open Windows"
+DiskName="OnePlus Open Audio Driver Disk"
+DeviceDesc="OnePlus Open AudioReach Speakers"
+ServiceDesc="OnePlus Open AudioReach Speaker Driver"
+WaveFriendlyName="OnePlus Open Speakers"
+TopoFriendlyName="OnePlus Open Speakers Mixer"
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER="{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME="{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY="{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSNAME_Wave="WaveSpeaker"
+KSNAME_Topo="TopologySpeaker"

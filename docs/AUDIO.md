@@ -48,3 +48,10 @@ only streams when the amplifiers report a frame (TFA9873 reg `0x10` no longer `0
 * Amplifier volume/mute and a sane default gain (the first full-scale tone was very loud).
 * A Windows audio endpoint (WaveRT miniport) feeding this graph so apps and the volume slider work.
 * Microphones (WCD938x over SoundWire) after that.
+
+## Windows 11 WaveRT Audio Driver (`drivers/audio/OpenAudio`)
+
+- `OpenAudio.sys` (PortCls `IMiniportWaveRT` + `IMiniportWaveRTStreamNotification` + `IMiniportTopology`) is implemented and live-verified on `ROOT\MEDIA\0000` (`Status = OK`), enumerating **`Speakers (OnePlus Open AudioReach Speakers)`** (`SWD\MMDEVAPI\...`).
+- Windows `IAudioEndpointVolume` master volume (`0.50` / `0.75`) and mute (`true` / `false`) are live-verified and mapped to AudioReach `PARAM_ID_GAIN (0x08001006)`.
+- `OpenAudio.sys` autonomously brings up SMMU Stage-1, Gunyah `HYP_ASSIGN`, GPIO 121..124, PRM clocks, AudioReach graph, and all 3 NXP TFA9873 amplifiers (`PLLS=1, MANOPER=1, MANSTATE=9`) on load.
+- `OpenAudio` v1.0.0.8 restricts `DataRangeIntersection` to 16-bit 48 kHz stereo `WAVE_FORMAT_PCM` (expanding 16->32-bit in-kernel) to resolve `AUDCLNT_E_UNSUPPORTED_FORMAT (0x88890008)` from cached 32-bit `WAVE_FORMAT_PCM` `DeviceFormat`; fresh-boot WASAPI playback verification is pending next reboot.

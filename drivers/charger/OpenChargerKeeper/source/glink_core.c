@@ -518,8 +518,9 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
                                 s->Aud.SpfRspOpcode = U32(s->Aud.Local[i].Data + 20u);
                                 if(rlen >= 28u) s->Aud.SpfState = U32(s->Aud.Local[i].Data + 24u);
                             }
-                            /* Also enqueue full GPR packet into Aud.RxQ for userspace/WaveRT */
-                            {
+                            if(s->Aud.StreamMode && s->Aud.SpfRspOpcode == 0x05001004u){
+                                s->Aud.BufDoneCount++;
+                            } else {
                                 uint32_t nxt = (s->Aud.RxHead + 1u) % CK_AUD_QSLOTS;
                                 if(nxt != s->Aud.RxTail && rlen <= CK_AUD_BUF){
                                     s->Aud.RxQ[s->Aud.RxHead].Len = rlen;

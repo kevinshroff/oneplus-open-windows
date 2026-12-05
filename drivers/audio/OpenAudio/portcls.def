@@ -1,0 +1,9 @@
+LIBRARY portcls.sys
+EXPORTS
+    PcInitializeAdapterDriver
+    PcAddAdapterDevice
+    PcRegisterSubdevice
+    PcRegisterPhysicalConnection
+    PcNewPort
+    PcCompleteIrp
+    PcDispatchIrp

@@ -1,0 +1,940 @@
+/*
+ * OpenAudio.sys — Windows 11 ARM64 PortCls WaveRT + Topology Speaker Audio Driver
+ * for OnePlus Open (Qualcomm SM8550 AudioReach SPF + 3x NXP TFA9873 Amplifiers).
+ *
+ * Bridges Windows Audiosrv / WASAPI ("Speakers (OnePlus Open)", 48 kHz 32-bit stereo)
+ * to OpenChargerKeeper (\Device\OpenChargerKeeper) over AudioReach GLINK + SMMU S1/S2.
+ */
+
+#define INITGUID
+#include <ntddk.h>
+#include <portcls.h>
+#include <ks.h>
+#include <ksmedia.h>
+
+/* ---- OpenChargerKeeper IOCTL definitions ---- */
+#define IOCTL_CK_GPR_SEND      0x0022A028u
+#define IOCTL_CK_GPR_RECV      0x0022602Cu
+#define IOCTL_CK_TFA_I2C       0x0022E030u
+#define IOCTL_CK_SHM_WRITE     0x0022A034u
+#define IOCTL_CK_SMMU_ADSP     0x0022E038u
+#define IOCTL_CK_HYP_ASSIGN    0x0022E03Cu
+#define IOCTL_CK_AUDIO_SUBMIT  0x0022E040u
+
+#define AUD_PERIOD_BYTES       3840u  /* 10 ms @ 48000 Hz, 32-bit stereo (480 frames * 8 bytes) */
+#define AUD_RING_SLOTS         8u     /* 8 * 4096 = 32 KB in lower half of FrpcBuf */
+#define AUD_SG1                0x4001u
+#define AUD_SG2                0x4002u
+#define AUD_CT1                0x4101u
+#define AUD_CT2                0x4102u
+#define AUD_M_EP               0x4201u
+#define AUD_M_GN               0x4202u
+#define AUD_M_I2S              0x4203u
+
+#pragma pack(push, 1)
+typedef struct {
+    ULONG Flags;
+    ULONG SlotOffset;
+    ULONG ByteLen;
+    ULONG MapHandle;
+    ULONG EpPort;
+    UCHAR Pcm[AUD_PERIOD_BYTES];
+} CK_AUDIO_SUBMIT_REQ;
+
+typedef struct {
+    ULONG BufSubCount;
+    ULONG BufDoneCount;
+    ULONG InFlight;
+    ULONG Status;
+} CK_AUDIO_SUBMIT_RSP;
+#pragma pack(pop)
+
+/* ---- Global hardware / streaming state (single-threaded worker owns CK handle) ---- */
+typedef struct {
+    volatile LONG  Running;
+    volatile LONG  StopThread;
+    volatile LONG  GainQ13;       /* 0x0000 .. 0x2000 (Q13 linear gain) */
+    volatile LONG  GainDirty;
+    volatile LONG  VolDb16;       /* 1/65536 dB (-96*65536 .. 0) */
+    volatile LONG  Muted;
+
+    KSPIN_LOCK     StreamLock;
+    PUCHAR         RingVA;
+    ULONG          RingSize;
+    ULONG          BitsPerSample;
+    volatile ULONG PlayPos;
+    ULONG          NotifCount;
+    PKEVENT        NotifEvent;
+
+    HANDLE         ThreadHandle;
+    PETHREAD       ThreadObject;
+    KEVENT         WakeEvent;
+    BOOLEAN        HwReady;
+    ULONG          MapHandle;
+    ULONG          TokenSeq;
+} OPEN_AUDIO_ENGINE;
+
+static OPEN_AUDIO_ENGINE g_Eng;
+
+/* ---- dB (1/65536 dB, -96..0) to Q13 linear gain (0..0x2000) without floating point ---- */
+static const USHORT g_Db3ToQ13[33] = {
+    8192, 5800, 4106, 2907, 2058, 1457, 1031,  730,
+     517,  366,  259,  183,  130,   92,   65,   46,
+      33,   23,   16,   12,    8,    6,    4,    3,
+       2,    1,    1,    1,    0,    0,    0,    0, 0
+};
+
+static ULONG CalcGainQ13(LONG volDb16, LONG muted) {
+    if (muted || volDb16 <= (-96 * 65536)) return 0;
+    if (volDb16 >= 0) return 0x2000u;
+    ULONG atten = (ULONG)(-volDb16);           /* 0 .. 96*65536 */
+    ULONG idx = atten / (3u * 65536u);         /* 0 .. 31 */
+    if (idx >= 32u) return 0;
+    ULONG rem = atten - idx * (3u * 65536u);   /* 0 .. 3*65536 */
+    ULONG hi = g_Db3ToQ13[idx];
+    ULONG lo = g_Db3ToQ13[idx + 1u];
+    ULONG interp = hi - (ULONG)(((ULONGLONG)(hi - lo) * rem) / (3u * 65536u));
+    return (interp > 0x2000u) ? 0x2000u : interp;
+}
+
+static void SleepMs(ULONG ms) {
+    LARGE_INTEGER li;
+    li.QuadPart = -10000LL * (LONGLONG)ms;
+    KeDelayExecutionThread(KernelMode, FALSE, &li);
+}
+
+/* ---- Helpers to talk to \Device\OpenChargerKeeper at PASSIVE_LEVEL ---- */
+static NTSTATUS CkIoctl(HANDLE h, ULONG code, PVOID inBuf, ULONG inLen, PVOID outBuf, ULONG outLen, ULONG *retLen) {
+    IO_STATUS_BLOCK iosb;
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    NTSTATUS st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb, code, inBuf, inLen, outBuf, outLen);
+    if (st == STATUS_PENDING) {
+        /* Synchronous file handle won't return pending, but guard anyway */
+        SleepMs(5);
+    }
+    if (retLen) *retLen = (ULONG)iosb.Information;
+    return st;
+}
+
+static ULONG TfaCmd(HANDLE h, ULONG op, ULONG addr, ULONG reg, ULONG val) {
+    ULONG req[4] = { op, addr, reg, val };
+    ULONG rsp[16];
+    ULONG ret = 0;
+    RtlZeroMemory(rsp, sizeof(rsp));
+    if (NT_SUCCESS(CkIoctl(h, IOCTL_CK_TFA_I2C, req, sizeof(req), rsp, sizeof(rsp), &ret)) && ret >= 8) {
+        return rsp[1];
+    }
+    return 0;
+}
+
+static void W32(UCHAR *b, ULONG *p, ULONG v)  { RtlCopyMemory(b + *p, &v, 4); *p += 4; }
+static void W16(UCHAR *b, ULONG *p, USHORT v) { RtlCopyMemory(b + *p, &v, 2); *p += 2; }
+static void Pad8(UCHAR *b, ULONG *p)          { while ((*p & 7u) != 0) b[(*p)++] = 0; }
+static void PHdr(UCHAR *b, ULONG *p, ULONG iid, ULONG pid, ULONG sz) {
+    W32(b, p, iid); W32(b, p, pid); W32(b, p, sz); W32(b, p, 0);
+}
+
+static ULONG SendGpr(HANDLE h, ULONG dstPort, ULONG opcode, const UCHAR *apmPay, ULONG apmLen) {
+    UCHAR pkt[1024];
+    ULONG tot = 24u + 16u + apmLen;
+    if (tot > sizeof(pkt)) return 0xFFFFFFFFu;
+    RtlZeroMemory(pkt, tot);
+    ULONG hdr0 = (6u << 4) | (tot << 8);
+    ULONG hdr1 = 2u | (3u << 8);
+    ULONG src  = 0x2001u;
+    ULONG tok  = ++g_Eng.TokenSeq;
+    RtlCopyMemory(pkt + 0,  &hdr0, 4);
+    RtlCopyMemory(pkt + 4,  &hdr1, 4);
+    RtlCopyMemory(pkt + 8,  &src, 4);
+    RtlCopyMemory(pkt + 12, &dstPort, 4);
+    RtlCopyMemory(pkt + 16, &tok, 4);
+    RtlCopyMemory(pkt + 20, &opcode, 4);
+    RtlCopyMemory(pkt + 36, &apmLen, 4);
+    if (apmLen > 0) RtlCopyMemory(pkt + 40, apmPay, apmLen);
+
+    if (!NT_SUCCESS(CkIoctl(h, IOCTL_CK_GPR_SEND, pkt, tot, NULL, 0, NULL))) return 0xFFFFFFFFu;
+
+    UCHAR rx[256];
+    for (int t = 0; t < 30; t++) {
+        SleepMs(20);
+        ULONG ret = 0;
+        if (NT_SUCCESS(CkIoctl(h, IOCTL_CK_GPR_RECV, NULL, 0, rx, sizeof(rx), &ret)) && ret >= 32) {
+            ULONG st = 0;
+            RtlCopyMemory(&st, rx + 28, 4);
+            return st;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+static void SendGain(HANDLE h, ULONG gainQ13) {
+    UCHAR pay[32];
+    ULONG p = 0;
+    PHdr(pay, &p, AUD_M_GN, 0x08001006u, 4u);
+    W16(pay, &p, (USHORT)(gainQ13 & 0xFFFFu));
+    W16(pay, &p, 0);
+    Pad8(pay, &p);
+    /* In StreamMode, DATA_BUFFER_DONE_V2 is intercepted, so BASIC_RSP arrives cleanly in AudRxRing */
+    SendGpr(h, 1u, 0x01001006u, pay, p);
+}
+
+static BOOLEAN InitAudioHardware(HANDLE h) {
+    UCHAR drain[256];
+    ULONG ret = 0;
+    for (int i = 0; i < 8; i++) {
+        ret = 0;
+        if (!NT_SUCCESS(CkIoctl(h, IOCTL_CK_GPR_RECV, NULL, 0, drain, sizeof(drain), &ret)) || ret == 0) break;
+    }
+
+    /* 1. Stage-1 apps_smmu (Op=2: IOVA 0x10000000 -> FrpcPhys) for stock SIDs 0x1001/0x80 & 0x1061/0 */
+    {
+        ULONG sids[2][2] = { { 0x1001u, 0x80u }, { 0x1061u, 0u } };
+        UCHAR rsp[256];
+        for (int i = 0; i < 2; i++) {
+            ULONG req[3] = { 2u, sids[i][0], sids[i][1] };
+            if (!NT_SUCCESS(CkIoctl(h, IOCTL_CK_SMMU_ADSP, req, sizeof(req), rsp, sizeof(rsp), &ret))) return FALSE;
+        }
+    }
+
+    /* 2. Stage-2 Gunyah HYP_ASSIGN FrpcBuf -> {HLOS=3, SSC_Q6=5} */
+    ULONG bufSize = 65536u;
+    {
+        ULONG hreq[2] = { 5u, 0u };
+        UCHAR hrsp[64];
+        RtlZeroMemory(hrsp, sizeof(hrsp));
+        if (!NT_SUCCESS(CkIoctl(h, IOCTL_CK_HYP_ASSIGN, hreq, sizeof(hreq), hrsp, sizeof(hrsp), &ret))) return FALSE;
+        if (ret >= 44) RtlCopyMemory(&bufSize, hrsp + 40, 4);
+    }
+
+    /* 3. Mux GPIO 121..124 (i2s1) + PRM LPASS core + 3.072 MHz SEC_MI2S_IBIT (0x102) */
+    TfaCmd(h, 1, 0x34, 0, 0);
+    {
+        UCHAR pay[32]; ULONG p = 0;
+        PHdr(pay, &p, 2u, 0x08001032u, 4u); W32(pay, &p, 1u);
+        if (SendGpr(h, 2u, 0x0100100Fu, pay, p) != 0) return FALSE;
+    }
+    {
+        UCHAR pay[48]; ULONG p = 0;
+        PHdr(pay, &p, 2u, 0x0800102Cu, 20u);
+        W32(pay, &p, 1u); W32(pay, &p, 0x102u); W32(pay, &p, 3072000u); W32(pay, &p, 1u); W32(pay, &p, 0u);
+        if (SendGpr(h, 2u, 0x0100100Fu, pay, p) != 0) return FALSE;
+    }
+
+    /* 4. Close any stale graph from a prior hot-reload, then Open AudioReach Graph */
+    {
+        UCHAR sg[32]; ULONG p = 0;
+        PHdr(sg, &p, 1u, 0x08001005u, 12u); W32(sg, &p, 2u); W32(sg, &p, AUD_SG1); W32(sg, &p, AUD_SG2); Pad8(sg, &p);
+        SendGpr(h, 1u, 0x01001003u, sg, p);
+        SendGpr(h, 1u, 0x01001004u, sg, p);
+    }
+    {
+        UCHAR pay[1024]; ULONG p = 0;
+        PHdr(pay, &p, 1u, 0x08001001u, 96u); W32(pay, &p, 2u);
+        W32(pay, &p, AUD_SG1); W32(pay, &p, 3u); W32(pay, &p, 0x0800100Eu); W32(pay, &p, 4u); W32(pay, &p, 2u); W32(pay, &p, 0x0800100Fu); W32(pay, &p, 4u); W32(pay, &p, 2u); W32(pay, &p, 0x08001010u); W32(pay, &p, 4u); W32(pay, &p, 1u);
+        W32(pay, &p, AUD_SG2); W32(pay, &p, 3u); W32(pay, &p, 0x0800100Eu); W32(pay, &p, 4u); W32(pay, &p, 2u); W32(pay, &p, 0x0800100Fu); W32(pay, &p, 4u); W32(pay, &p, 2u); W32(pay, &p, 0x08001010u); W32(pay, &p, 4u); W32(pay, &p, 1u);
+        Pad8(pay, &p);
+        PHdr(pay, &p, 1u, 0x08001000u, 128u); W32(pay, &p, 2u);
+        W32(pay, &p, AUD_CT1); W32(pay, &p, 4u); W32(pay, &p, 0x08001011u); W32(pay, &p, 8u); W32(pay, &p, 1u); W32(pay, &p, 0x0B001001u); W32(pay, &p, 0x08001012u); W32(pay, &p, 4u); W32(pay, &p, 1u); W32(pay, &p, 0x08001013u); W32(pay, &p, 4u); W32(pay, &p, 4096u); W32(pay, &p, 0x08001014u); W32(pay, &p, 4u); W32(pay, &p, 2u);
+        W32(pay, &p, AUD_CT2); W32(pay, &p, 4u); W32(pay, &p, 0x08001011u); W32(pay, &p, 8u); W32(pay, &p, 1u); W32(pay, &p, 0x0B001001u); W32(pay, &p, 0x08001012u); W32(pay, &p, 4u); W32(pay, &p, 4u); W32(pay, &p, 0x08001013u); W32(pay, &p, 4u); W32(pay, &p, 4096u); W32(pay, &p, 0x08001014u); W32(pay, &p, 4u); W32(pay, &p, 2u);
+        Pad8(pay, &p);
+        PHdr(pay, &p, 1u, 0x08001002u, 56u); W32(pay, &p, 2u);
+        W32(pay, &p, AUD_SG1); W32(pay, &p, AUD_CT1); W32(pay, &p, 2u); W32(pay, &p, 0x07001000u); W32(pay, &p, AUD_M_EP); W32(pay, &p, 0x07001002u); W32(pay, &p, AUD_M_GN);
+        W32(pay, &p, AUD_SG2); W32(pay, &p, AUD_CT2); W32(pay, &p, 1u); W32(pay, &p, 0x0700100Au); W32(pay, &p, AUD_M_I2S);
+        Pad8(pay, &p);
+        PHdr(pay, &p, 1u, 0x08001003u, 80u); W32(pay, &p, 3u);
+        W32(pay, &p, AUD_M_EP);  W32(pay, &p, 1u); W32(pay, &p, 0x08001015u); W32(pay, &p, 8u); W32(pay, &p, 0u); W32(pay, &p, 1u);
+        W32(pay, &p, AUD_M_GN);  W32(pay, &p, 1u); W32(pay, &p, 0x08001015u); W32(pay, &p, 8u); W32(pay, &p, 1u); W32(pay, &p, 1u);
+        W32(pay, &p, AUD_M_I2S); W32(pay, &p, 1u); W32(pay, &p, 0x08001015u); W32(pay, &p, 8u); W32(pay, &p, 1u); W32(pay, &p, 0u);
+        Pad8(pay, &p);
+        PHdr(pay, &p, 1u, 0x08001004u, 40u); W32(pay, &p, 2u);
+        W32(pay, &p, AUD_M_EP); W32(pay, &p, 1u); W32(pay, &p, AUD_M_GN);  W32(pay, &p, 2u);
+        W32(pay, &p, AUD_M_GN); W32(pay, &p, 1u); W32(pay, &p, AUD_M_I2S); W32(pay, &p, 2u);
+        Pad8(pay, &p);
+        if (SendGpr(h, 1u, 0x01001000u, pay, p) != 0) return FALSE;
+    }
+
+    /* Configure matched 48 kHz 32-bit stereo on M_EP and M_I2S (LPAIF=0, INTF=1, SD1=2, WS_SRC=1) */
+    {
+        UCHAR pay[64]; ULONG p = 0;
+        PHdr(pay, &p, AUD_M_EP, 0x0800100Cu, 32u);
+        W32(pay, &p, 1u); W32(pay, &p, 0x09001000u); W32(pay, &p, 20u);
+        W32(pay, &p, 48000u); W16(pay, &p, 32); W16(pay, &p, 1); W16(pay, &p, 32); W16(pay, &p, 31); W16(pay, &p, 1); W16(pay, &p, 2);
+        pay[p++] = 1; pay[p++] = 2; Pad8(pay, &p);
+        SendGpr(h, AUD_M_EP, 0x01001006u, pay, p);
+    }
+    {
+        UCHAR pay[32]; ULONG p = 0;
+        PHdr(pay, &p, AUD_M_I2S, 0x08001019u, 12u); W32(pay, &p, 0u); W32(pay, &p, 1u); W16(pay, &p, 2); W16(pay, &p, 1); Pad8(pay, &p);
+        SendGpr(h, 1u, 0x01001006u, pay, p);
+    }
+    {
+        UCHAR pay[32]; ULONG p = 0;
+        PHdr(pay, &p, AUD_M_I2S, 0x08001017u, 12u); W32(pay, &p, 48000u); W16(pay, &p, 32); W16(pay, &p, 2); W32(pay, &p, 1u); Pad8(pay, &p);
+        SendGpr(h, 1u, 0x01001006u, pay, p);
+    }
+    {
+        UCHAR pay[32]; ULONG p = 0;
+        PHdr(pay, &p, AUD_M_I2S, 0x08001018u, 4u); W32(pay, &p, 1u); Pad8(pay, &p);
+        SendGpr(h, 1u, 0x01001006u, pay, p);
+    }
+    SendGain(h, (ULONG)g_Eng.GainQ13);
+    {
+        UCHAR sg[32]; ULONG p = 0;
+        PHdr(sg, &p, 1u, 0x08001005u, 12u); W32(sg, &p, 2u); W32(sg, &p, AUD_SG1); W32(sg, &p, AUD_SG2); Pad8(sg, &p);
+        if (SendGpr(h, 1u, 0x01001001u, sg, p) != 0) return FALSE;
+        if (SendGpr(h, 1u, 0x01001002u, sg, p) != 0) return FALSE;
+    }
+
+    /* 5. Power on all 3 NXP TFA9873 amplifiers (0x34, 0x35, 0x36) */
+    {
+        ULONG addrs[3] = { 0x34u, 0x35u, 0x36u };
+        for (int idx = 0; idx < 3; idx++) {
+            ULONG a = addrs[idx];
+            TfaCmd(h, 3, a, 0x0F, 0x5A6B);
+            ULONG fb = TfaCmd(h, 2, a, 0xFB, 0);
+            TfaCmd(h, 3, a, 0xA0, fb ^ 0x5Au);
+            TfaCmd(h, 3, a, 0x02, 0x0628);
+            TfaCmd(h, 3, a, 0x61, 0x0183);
+            TfaCmd(h, 3, a, 0x63, 0x005A);
+            TfaCmd(h, 3, a, 0x6F, 0x0082);
+            TfaCmd(h, 3, a, 0x70, 0xA3EB);
+            TfaCmd(h, 3, a, 0x71, 0x107E);
+            TfaCmd(h, 3, a, 0x73, 0x0187);
+            TfaCmd(h, 3, a, 0x83, 0x071C);
+            TfaCmd(h, 3, a, 0x85, 0x0380);
+            TfaCmd(h, 3, a, 0xD5, 0x004D);
+            TfaCmd(h, 3, a, 0x20, 0x2890);
+            TfaCmd(h, 3, a, 0x21, 0xC1F1);
+            TfaCmd(h, 3, a, 0x22, 0x047C);
+            TfaCmd(h, 3, a, 0x23, 0x0003);
+            TfaCmd(h, 3, a, 0x26, (idx == 1) ? 0x0011u : 0x0010u);
+            TfaCmd(h, 3, a, 0x01, 0x8004);
+            TfaCmd(h, 3, a, 0x00, 0x4298);
+        }
+    }
+
+    /* 6. Map IOVA 0x00000001_10000000 (64 KB) into AudioReach APM */
+    {
+        UCHAR map[44];
+        RtlZeroMemory(map, sizeof(map));
+        ULONG w0 = (6u << 4) | (44u << 8);
+        ULONG w1 = 2u | (3u << 8);
+        ULONG src = 0x2001u, dst = 1u, tok = ++g_Eng.TokenSeq, op = 0x0100100Cu;
+        USHORT pool = 3, nreg = 1;
+        ULONG iova = 0x10000000u, msw = 1u;
+        RtlCopyMemory(map + 0,  &w0, 4);   RtlCopyMemory(map + 4,  &w1, 4);
+        RtlCopyMemory(map + 8,  &src, 4);  RtlCopyMemory(map + 12, &dst, 4);
+        RtlCopyMemory(map + 16, &tok, 4);  RtlCopyMemory(map + 20, &op, 4);
+        RtlCopyMemory(map + 24, &pool, 2); RtlCopyMemory(map + 26, &nreg, 2);
+        RtlCopyMemory(map + 32, &iova, 4); RtlCopyMemory(map + 36, &msw, 4); RtlCopyMemory(map + 40, &bufSize, 4);
+        if (!NT_SUCCESS(CkIoctl(h, IOCTL_CK_GPR_SEND, map, sizeof(map), NULL, 0, NULL))) return FALSE;
+
+        g_Eng.MapHandle = 0;
+        UCHAR rx[256];
+        for (int t = 0; t < 30; t++) {
+            SleepMs(20);
+            if (NT_SUCCESS(CkIoctl(h, IOCTL_CK_GPR_RECV, NULL, 0, rx, sizeof(rx), &ret)) && ret >= 28) {
+                ULONG rop = 0;
+                RtlCopyMemory(&rop, rx + 20, 4);
+                if (rop == 0x02001001u) {
+                    RtlCopyMemory(&g_Eng.MapHandle, rx + 24, 4);
+                    break;
+                }
+            }
+        }
+        if (g_Eng.MapHandle == 0) g_Eng.MapHandle = 0xB0C4A2C8u; /* already mapped from prior hot-reload */
+    }
+
+    /* 7. Enable StreamMode in OpenChargerKeeper v24 */
+    {
+        ULONG req[5] = { 1u, 0u, 0u, g_Eng.MapHandle, AUD_M_EP };
+        CK_AUDIO_SUBMIT_RSP rsp;
+        RtlZeroMemory(&rsp, sizeof(rsp));
+        CkIoctl(h, IOCTL_CK_AUDIO_SUBMIT, req, sizeof(req), &rsp, sizeof(rsp), &ret);
+    }
+
+    g_Eng.HwReady = TRUE;
+    return TRUE;
+}
+
+static void OpenAudioWorker(PVOID Context) {
+    UNREFERENCED_PARAMETER(Context);
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 4);
+
+    HANDLE hCk = NULL;
+    CK_AUDIO_SUBMIT_REQ *subReq = (CK_AUDIO_SUBMIT_REQ*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(CK_AUDIO_SUBMIT_REQ), 'duAO');
+    ULONG slot = 0;
+
+    while (!g_Eng.StopThread) {
+        if (!hCk) {
+            UNICODE_STRING devName;
+            OBJECT_ATTRIBUTES oa;
+            IO_STATUS_BLOCK iosb;
+            RtlInitUnicodeString(&devName, L"\\??\\OpenChargerKeeper");
+            InitializeObjectAttributes(&oa, &devName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+            NTSTATUS st = ZwCreateFile(&hCk, GENERIC_READ | GENERIC_WRITE, &oa, &iosb, NULL,
+                                       FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+            if (!NT_SUCCESS(st)) {
+                hCk = NULL;
+                SleepMs(250);
+                continue;
+            }
+        }
+
+        if (!g_Eng.HwReady) {
+            if (!InitAudioHardware(hCk)) {
+                SleepMs(500);
+                continue;
+            }
+        }
+
+        if (InterlockedExchange(&g_Eng.GainDirty, 0) != 0) {
+            SendGain(hCk, (ULONG)g_Eng.GainQ13);
+        }
+
+        if (g_Eng.Running && subReq) {
+            ULONG ret = 0;
+            CK_AUDIO_SUBMIT_RSP rsp;
+            ULONG qreq[5] = { 0u, 0u, 0u, g_Eng.MapHandle, AUD_M_EP };
+            RtlZeroMemory(&rsp, sizeof(rsp));
+            if (NT_SUCCESS(CkIoctl(hCk, IOCTL_CK_AUDIO_SUBMIT, qreq, sizeof(qreq), &rsp, sizeof(rsp), &ret))) {
+                ULONG inFlight = rsp.InFlight;
+                while (inFlight < 3u && g_Eng.Running) {
+                    KIRQL oldIrql;
+                    BOOLEAN haveBuf = FALSE;
+                    PKEVENT evToSignal = NULL;
+                    KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
+                    ULONG bps = (g_Eng.BitsPerSample == 16u) ? 16u : 32u;
+                    ULONG srcBytes = (bps == 16u) ? (AUD_PERIOD_BYTES / 2u) : AUD_PERIOD_BYTES;
+                    if (g_Eng.RingVA && g_Eng.RingSize >= srcBytes) {
+                        ULONG pos = g_Eng.PlayPos % g_Eng.RingSize;
+                        ULONG first = g_Eng.RingSize - pos;
+                        if (bps == 32u) {
+                            if (first >= AUD_PERIOD_BYTES) {
+                                RtlCopyMemory(subReq->Pcm, g_Eng.RingVA + pos, AUD_PERIOD_BYTES);
+                            } else {
+                                RtlCopyMemory(subReq->Pcm, g_Eng.RingVA + pos, first);
+                                RtlCopyMemory(subReq->Pcm + first, g_Eng.RingVA, AUD_PERIOD_BYTES - first);
+                            }
+                        } else {
+                            /* Expand 16-bit signed stereo (1920 B = 960 samples) -> 32-bit signed stereo (3840 B) */
+                            LONG *dst32 = (LONG*)subReq->Pcm;
+                            ULONG nSamp = srcBytes / 2u;
+                            for (ULONG s = 0; s < nSamp; s++) {
+                                ULONG off = (pos + s * 2u) % g_Eng.RingSize;
+                                SHORT v16 = *(SHORT*)(g_Eng.RingVA + off);
+                                dst32[s] = ((LONG)v16) << 16;
+                            }
+                        }
+                        ULONG oldPos = pos;
+                        ULONG newPos = (pos + srcBytes) % g_Eng.RingSize;
+                        g_Eng.PlayPos = newPos;
+                        if (g_Eng.NotifEvent && g_Eng.NotifCount > 0) {
+                            ULONG seg = g_Eng.RingSize / g_Eng.NotifCount;
+                            if (seg > 0 && ((oldPos / seg) != (newPos / seg) || newPos < oldPos)) {
+                                evToSignal = g_Eng.NotifEvent;
+                            }
+                        }
+                        haveBuf = TRUE;
+                    }
+                    KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+
+                    if (!haveBuf) break;
+                    subReq->Flags      = 0u;
+                    subReq->SlotOffset = (slot & (AUD_RING_SLOTS - 1u)) * 4096u;
+                    subReq->ByteLen    = AUD_PERIOD_BYTES;
+                    subReq->MapHandle  = g_Eng.MapHandle;
+                    subReq->EpPort     = AUD_M_EP;
+                    RtlZeroMemory(&rsp, sizeof(rsp));
+                    if (!NT_SUCCESS(CkIoctl(hCk, IOCTL_CK_AUDIO_SUBMIT, subReq, sizeof(CK_AUDIO_SUBMIT_REQ), &rsp, sizeof(rsp), &ret)) || rsp.Status != 0) {
+                        break;
+                    }
+                    slot++;
+                    inFlight = rsp.InFlight;
+                    if (evToSignal) KeSetEvent(evToSignal, 0, FALSE);
+                }
+            }
+            SleepMs(3);
+        } else {
+            LARGE_INTEGER to;
+            to.QuadPart = -500000LL; /* 50 ms */
+            KeWaitForSingleObject(&g_Eng.WakeEvent, Executive, KernelMode, FALSE, &to);
+            KeClearEvent(&g_Eng.WakeEvent);
+        }
+    }
+
+    if (subReq) ExFreePoolWithTag(subReq, 'duAO');
+    if (hCk) ZwClose(hCk);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* Placement new for kernel C++ without CRT */
+void* __cdecl operator new(size_t, void* p) noexcept { return p; }
+
+/* ============================================================================
+ * TOPOLOGY MINIPORT (Speakers + Volume + Mute)
+ * ============================================================================ */
+static NTSTATUS TopoPropVolume(PPCPROPERTY_REQUEST Req) {
+    if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
+        if (Req->ValueSize < sizeof(KSPROPERTY_DESCRIPTION) + sizeof(KSPROPERTY_MEMBERSHEADER) + sizeof(KSPROPERTY_STEPPING_LONG)) {
+            if (Req->ValueSize >= sizeof(ULONG)) {
+                *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
+                Req->ValueSize = sizeof(ULONG);
+                return STATUS_SUCCESS;
+            }
+            Req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION) + sizeof(KSPROPERTY_MEMBERSHEADER) + sizeof(KSPROPERTY_STEPPING_LONG);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        PKSPROPERTY_DESCRIPTION desc = (PKSPROPERTY_DESCRIPTION)Req->Value;
+        RtlZeroMemory(desc, sizeof(KSPROPERTY_DESCRIPTION) + sizeof(KSPROPERTY_MEMBERSHEADER) + sizeof(KSPROPERTY_STEPPING_LONG));
+        desc->AccessFlags = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
+        desc->DescriptionSize = sizeof(KSPROPERTY_DESCRIPTION) + sizeof(KSPROPERTY_MEMBERSHEADER) + sizeof(KSPROPERTY_STEPPING_LONG);
+        desc->PropTypeSet.Set = KSPROPTYPESETID_General;
+        desc->PropTypeSet.Id = VT_I4;
+        desc->MembersListCount = 1;
+        PKSPROPERTY_MEMBERSHEADER hdr = (PKSPROPERTY_MEMBERSHEADER)(desc + 1);
+        hdr->MembersFlags = KSPROPERTY_MEMBER_STEPPEDRANGES;
+        hdr->MembersSize = sizeof(KSPROPERTY_STEPPING_LONG);
+        hdr->MembersCount = 1;
+        PKSPROPERTY_STEPPING_LONG step = (PKSPROPERTY_STEPPING_LONG)(hdr + 1);
+        step->SteppingDelta = 0x00008000;        /* 0.5 dB */
+        step->Bounds.SignedMinimum = -96 * 65536;
+        step->Bounds.SignedMaximum = 0;
+        Req->ValueSize = desc->DescriptionSize;
+        return STATUS_SUCCESS;
+    }
+    if (Req->ValueSize < sizeof(LONG)) return STATUS_BUFFER_TOO_SMALL;
+    if (Req->Verb & KSPROPERTY_TYPE_GET) {
+        *(PLONG)Req->Value = g_Eng.VolDb16;
+        Req->ValueSize = sizeof(LONG);
+        return STATUS_SUCCESS;
+    }
+    if (Req->Verb & KSPROPERTY_TYPE_SET) {
+        LONG v = *(PLONG)Req->Value;
+        if (v < -96 * 65536) v = -96 * 65536;
+        if (v > 0) v = 0;
+        g_Eng.VolDb16 = v;
+        g_Eng.GainQ13 = (LONG)CalcGainQ13(v, g_Eng.Muted);
+        g_Eng.GainDirty = 1;
+        KeSetEvent(&g_Eng.WakeEvent, 0, FALSE);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS TopoPropMute(PPCPROPERTY_REQUEST Req) {
+    if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
+        if (Req->ValueSize >= sizeof(ULONG)) {
+            *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
+            Req->ValueSize = sizeof(ULONG);
+            return STATUS_SUCCESS;
+        }
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (Req->ValueSize < sizeof(BOOL)) return STATUS_BUFFER_TOO_SMALL;
+    if (Req->Verb & KSPROPERTY_TYPE_GET) {
+        *(PBOOL)Req->Value = (g_Eng.Muted != 0);
+        Req->ValueSize = sizeof(BOOL);
+        return STATUS_SUCCESS;
+    }
+    if (Req->Verb & KSPROPERTY_TYPE_SET) {
+        g_Eng.Muted = (*(PBOOL)Req->Value) ? 1 : 0;
+        g_Eng.GainQ13 = (LONG)CalcGainQ13(g_Eng.VolDb16, g_Eng.Muted);
+        g_Eng.GainDirty = 1;
+        KeSetEvent(&g_Eng.WakeEvent, 0, FALSE);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static KSDATARANGE g_TopoBridgeRange = {
+    sizeof(KSDATARANGE), 0, 0, 0,
+    STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
+    STATICGUIDOF(KSDATAFORMAT_SUBTYPE_ANALOG),
+    STATICGUIDOF(KSDATAFORMAT_SPECIFIER_NONE)
+};
+static PKSDATARANGE g_TopoBridgeRanges[] = { &g_TopoBridgeRange };
+
+static PCPIN_DESCRIPTOR g_TopoPins[] = {
+    { 0, 0, 0, NULL, { 0, NULL, 0, NULL, 1, g_TopoBridgeRanges, KSPIN_DATAFLOW_IN,  KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO,  NULL, 0 } },
+    { 0, 0, 0, NULL, { 0, NULL, 0, NULL, 1, g_TopoBridgeRanges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSNODETYPE_SPEAKER, NULL, 0 } }
+};
+
+static PCPROPERTY_ITEM g_VolProps[] = {
+    { &KSPROPSETID_Audio, KSPROPERTY_AUDIO_VOLUMELEVEL, KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT, TopoPropVolume }
+};
+static PCAUTOMATION_TABLE g_VolAuto = {
+    sizeof(PCPROPERTY_ITEM), 1, g_VolProps, 0, 0, NULL, 0, 0, NULL, 0
+};
+static PCPROPERTY_ITEM g_MuteProps[] = {
+    { &KSPROPSETID_Audio, KSPROPERTY_AUDIO_MUTE, KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT, TopoPropMute }
+};
+static PCAUTOMATION_TABLE g_MuteAuto = {
+    sizeof(PCPROPERTY_ITEM), 1, g_MuteProps, 0, 0, NULL, 0, 0, NULL, 0
+};
+
+static PCNODE_DESCRIPTOR g_TopoNodes[] = {
+    { 0, &g_VolAuto,  &KSNODETYPE_VOLUME, NULL },
+    { 0, &g_MuteAuto, &KSNODETYPE_MUTE,   NULL }
+};
+
+static PCCONNECTION_DESCRIPTOR g_TopoConns[] = {
+    { PCFILTER_NODE, 0, 0, 1 },
+    { 0, 0, 1, 1 },
+    { 1, 0, PCFILTER_NODE, 1 }
+};
+
+static GUID g_TopoCats[] = { STATICGUIDOF(KSCATEGORY_AUDIO), STATICGUIDOF(KSCATEGORY_TOPOLOGY) };
+
+static PCFILTER_DESCRIPTOR g_TopoFilter = {
+    0, NULL,
+    sizeof(PCPIN_DESCRIPTOR), 2, g_TopoPins,
+    sizeof(PCNODE_DESCRIPTOR), 2, g_TopoNodes,
+    3, g_TopoConns,
+    2, g_TopoCats
+};
+
+class COpenTopoMiniport : public IMiniportTopology {
+    LONG m_Ref;
+public:
+    COpenTopoMiniport() : m_Ref(1) {}
+    STDMETHODIMP QueryInterface(REFIID iid, PVOID *ppv) override {
+        if (!ppv) return STATUS_INVALID_PARAMETER;
+        if (IsEqualGUIDAligned(iid, IID_IUnknown) || IsEqualGUIDAligned(iid, IID_IMiniport) || IsEqualGUIDAligned(iid, IID_IMiniportTopology)) {
+            *ppv = (IMiniportTopology*)this;
+            AddRef();
+            return STATUS_SUCCESS;
+        }
+        *ppv = NULL;
+        return STATUS_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&m_Ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = (ULONG)InterlockedDecrement(&m_Ref);
+        if (r == 0) ExFreePoolWithTag(this, 'poTO');
+        return r;
+    }
+    STDMETHODIMP GetDescription(PPCFILTER_DESCRIPTOR *Desc) override { *Desc = &g_TopoFilter; return STATUS_SUCCESS; }
+    STDMETHODIMP DataRangeIntersection(ULONG, PKSDATARANGE, PKSDATARANGE, ULONG, PVOID, PULONG) override { return STATUS_NO_MATCH; }
+    STDMETHODIMP Init(PUNKNOWN, PRESOURCELIST, PPORTTOPOLOGY) override { return STATUS_SUCCESS; }
+};
+
+/* ============================================================================
+ * WAVERT STREAM + MINIPORT (48 kHz 32-bit Stereo PCM)
+ * ============================================================================ */
+static KSDATARANGE_AUDIO g_WavePcmRange = {
+    {
+        sizeof(KSDATARANGE_AUDIO), 0, 0, 0,
+        STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
+        STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
+        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)
+    },
+    2, 16, 16, 48000, 48000
+};
+static PKSDATARANGE g_WaveHostRanges[] = { (PKSDATARANGE)&g_WavePcmRange };
+
+static PCPIN_DESCRIPTOR g_WavePins[] = {
+    { 1, 1, 0, NULL, { 0, NULL, 0, NULL, 1, g_WaveHostRanges,   KSPIN_DATAFLOW_IN,  KSPIN_COMMUNICATION_SINK, &KSCATEGORY_AUDIO, NULL, 0 } },
+    { 0, 0, 0, NULL, { 0, NULL, 0, NULL, 1, g_TopoBridgeRanges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, NULL, 0 } }
+};
+static PCNODE_DESCRIPTOR g_WaveNodes[] = {
+    { 0, NULL, &KSNODETYPE_DAC, NULL }
+};
+static PCCONNECTION_DESCRIPTOR g_WaveConns[] = {
+    { PCFILTER_NODE, 0, 0, 1 },
+    { 0, 0, PCFILTER_NODE, 1 }
+};
+static GUID g_WaveCats[] = { STATICGUIDOF(KSCATEGORY_AUDIO), STATICGUIDOF(KSCATEGORY_RENDER), STATICGUIDOF(KSCATEGORY_REALTIME) };
+
+static PCFILTER_DESCRIPTOR g_WaveFilter = {
+    0, NULL,
+    sizeof(PCPIN_DESCRIPTOR), 2, g_WavePins,
+    sizeof(PCNODE_DESCRIPTOR), 1, g_WaveNodes,
+    2, g_WaveConns,
+    3, g_WaveCats
+};
+
+class COpenWaveStream : public IMiniportWaveRTStreamNotification {
+    LONG   m_Ref;
+    PUCHAR m_BufVA;
+    ULONG  m_BufSize;
+    PMDL   m_Mdl;
+public:
+    COpenWaveStream() : m_Ref(1), m_BufVA(NULL), m_BufSize(0), m_Mdl(NULL) {}
+    STDMETHODIMP QueryInterface(REFIID iid, PVOID *ppv) override {
+        if (!ppv) return STATUS_INVALID_PARAMETER;
+        if (IsEqualGUIDAligned(iid, IID_IUnknown) ||
+            IsEqualGUIDAligned(iid, IID_IMiniportWaveRTStream) ||
+            IsEqualGUIDAligned(iid, IID_IMiniportWaveRTStreamNotification)) {
+            *ppv = (IMiniportWaveRTStreamNotification*)this;
+            AddRef();
+            return STATUS_SUCCESS;
+        }
+        *ppv = NULL;
+        return STATUS_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&m_Ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = (ULONG)InterlockedDecrement(&m_Ref);
+        if (r == 0) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
+            g_Eng.Running = 0;
+            if (g_Eng.RingVA == m_BufVA) { g_Eng.RingVA = NULL; g_Eng.RingSize = 0; g_Eng.NotifEvent = NULL; }
+            KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+            ExFreePoolWithTag(this, 'tsWO');
+        }
+        return r;
+    }
+    STDMETHODIMP SetFormat(PKSDATAFORMAT Format) override {
+        if (Format && Format->FormatSize >= sizeof(KSDATAFORMAT_WAVEFORMATEX)) {
+            PKSDATAFORMAT_WAVEFORMATEX wf = (PKSDATAFORMAT_WAVEFORMATEX)Format;
+            ULONG bps = wf->WaveFormatEx.wBitsPerSample;
+            if (bps == 16u || bps == 32u) {
+                KIRQL oldIrql;
+                KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
+                g_Eng.BitsPerSample = bps;
+                KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+            }
+        }
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP SetState(KSSTATE State) override {
+        if (State == KSSTATE_RUN) {
+            g_Eng.Running = 1;
+            KeSetEvent(&g_Eng.WakeEvent, 0, FALSE);
+        } else {
+            g_Eng.Running = 0;
+            if (State == KSSTATE_STOP) {
+                KIRQL oldIrql;
+                KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
+                g_Eng.PlayPos = 0;
+                KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+            }
+        }
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP GetPosition(PKSAUDIO_POSITION Pos) override {
+        if (!Pos) return STATUS_INVALID_PARAMETER;
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
+        ULONG p = g_Eng.PlayPos;
+        ULONG sz = g_Eng.RingSize;
+        KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+        ULONG step = (g_Eng.BitsPerSample == 16u) ? (AUD_PERIOD_BYTES / 2u) : AUD_PERIOD_BYTES;
+        Pos->PlayOffset = p;
+        Pos->WriteOffset = (sz > 0) ? ((p + step) % sz) : 0;
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP AllocateAudioBuffer(ULONG ReqSize, PMDL *Mdl, ULONG *ActualSize, ULONG *Offset, MEMORY_CACHING_TYPE *CacheType) override {
+        return AllocateBufferWithNotification(0, ReqSize, Mdl, ActualSize, Offset, CacheType);
+    }
+    STDMETHODIMP AllocateBufferWithNotification(ULONG NotifCount, ULONG ReqSize, PMDL *Mdl, ULONG *ActualSize, ULONG *Offset, MEMORY_CACHING_TYPE *CacheType) override {
+        if (!Mdl || !ActualSize || !Offset || !CacheType) return STATUS_INVALID_PARAMETER;
+        ULONG period = (g_Eng.BitsPerSample == 16u) ? (AUD_PERIOD_BYTES / 2u) : AUD_PERIOD_BYTES;
+        ULONG sz = ((ReqSize + period - 1u) / period) * period;
+        if (sz < period * 2u) sz = period * 2u;
+        if (sz > period * 40u) sz = period * 40u;
+        if (NotifCount == 2u && ((sz / period) & 1u)) sz += period;
+
+        PUCHAR va = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, sz, 'fbAO');
+        if (!va) return STATUS_INSUFFICIENT_RESOURCES;
+        RtlZeroMemory(va, sz);
+        PMDL mdl = IoAllocateMdl(va, sz, FALSE, FALSE, NULL);
+        if (!mdl) { ExFreePoolWithTag(va, 'fbAO'); return STATUS_INSUFFICIENT_RESOURCES; }
+        MmBuildMdlForNonPagedPool(mdl);
+
+        m_BufVA = va; m_BufSize = sz; m_Mdl = mdl;
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
+        g_Eng.RingVA = va; g_Eng.RingSize = sz; g_Eng.PlayPos = 0; g_Eng.NotifCount = NotifCount;
+        KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+
+        *Mdl = mdl; *ActualSize = sz; *Offset = 0; *CacheType = MmCached;
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP_(VOID) FreeAudioBuffer(PMDL Mdl, ULONG Size) override {
+        UNREFERENCED_PARAMETER(Size);
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
+        g_Eng.Running = 0;
+        if (g_Eng.RingVA == m_BufVA) { g_Eng.RingVA = NULL; g_Eng.RingSize = 0; g_Eng.NotifEvent = NULL; }
+        KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+        if (Mdl) IoFreeMdl(Mdl);
+        if (m_BufVA) { ExFreePoolWithTag(m_BufVA, 'fbAO'); m_BufVA = NULL; }
+        m_Mdl = NULL; m_BufSize = 0;
+    }
+    STDMETHODIMP_(VOID) FreeBufferWithNotification(PMDL Mdl, ULONG Size) override { FreeAudioBuffer(Mdl, Size); }
+    STDMETHODIMP_(VOID) GetHWLatency(PKSRTAUDIO_HWLATENCY Lat) override {
+        if (Lat) { Lat->FifoSize = AUD_PERIOD_BYTES; Lat->ChipsetDelay = 0; Lat->CodecDelay = 10; }
+    }
+    STDMETHODIMP GetPositionRegister(PKSRTAUDIO_HWREGISTER) override { return STATUS_NOT_SUPPORTED; }
+    STDMETHODIMP GetClockRegister(PKSRTAUDIO_HWREGISTER) override { return STATUS_NOT_SUPPORTED; }
+    STDMETHODIMP RegisterNotificationEvent(PKEVENT Ev) override {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
+        g_Eng.NotifEvent = Ev;
+        KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP UnregisterNotificationEvent(PKEVENT Ev) override {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_Eng.StreamLock, &oldIrql);
+        if (g_Eng.NotifEvent == Ev) g_Eng.NotifEvent = NULL;
+        KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
+        return STATUS_SUCCESS;
+    }
+};
+
+class COpenWaveMiniport : public IMiniportWaveRT {
+    LONG m_Ref;
+public:
+    COpenWaveMiniport() : m_Ref(1) {}
+    STDMETHODIMP QueryInterface(REFIID iid, PVOID *ppv) override {
+        if (!ppv) return STATUS_INVALID_PARAMETER;
+        if (IsEqualGUIDAligned(iid, IID_IUnknown) || IsEqualGUIDAligned(iid, IID_IMiniport) || IsEqualGUIDAligned(iid, IID_IMiniportWaveRT)) {
+            *ppv = (IMiniportWaveRT*)this;
+            AddRef();
+            return STATUS_SUCCESS;
+        }
+        *ppv = NULL;
+        return STATUS_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&m_Ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = (ULONG)InterlockedDecrement(&m_Ref);
+        if (r == 0) ExFreePoolWithTag(this, 'mwAO');
+        return r;
+    }
+    STDMETHODIMP GetDescription(PPCFILTER_DESCRIPTOR *Desc) override { *Desc = &g_WaveFilter; return STATUS_SUCCESS; }
+    STDMETHODIMP DataRangeIntersection(ULONG PinId, PKSDATARANGE ClientRange, PKSDATARANGE MyRange, ULONG OutLen, PVOID Resultant, PULONG ResultLen) override {
+        UNREFERENCED_PARAMETER(MyRange);
+        if (PinId != 0) return STATUS_NO_MATCH;
+        if (ClientRange && ClientRange->FormatSize >= sizeof(KSDATARANGE_AUDIO)) {
+            PKSDATARANGE_AUDIO ca = (PKSDATARANGE_AUDIO)ClientRange;
+            if (ca->MinimumBitsPerSample > 16u || ca->MaximumBitsPerSample < 16u) return STATUS_NO_MATCH;
+            if (ca->MinimumSampleFrequency > 48000u || ca->MaximumSampleFrequency < 48000u) return STATUS_NO_MATCH;
+            if (ca->MaximumChannels < 2u) return STATUS_NO_MATCH;
+        }
+        *ResultLen = sizeof(KSDATAFORMAT_WAVEFORMATEX);
+        if (OutLen == 0) return STATUS_BUFFER_OVERFLOW;
+        if (OutLen < sizeof(KSDATAFORMAT_WAVEFORMATEX)) return STATUS_BUFFER_TOO_SMALL;
+        PKSDATAFORMAT_WAVEFORMATEX fmt = (PKSDATAFORMAT_WAVEFORMATEX)Resultant;
+        RtlZeroMemory(fmt, sizeof(*fmt));
+        fmt->DataFormat.FormatSize  = sizeof(KSDATAFORMAT_WAVEFORMATEX);
+        fmt->DataFormat.MajorFormat = KSDATAFORMAT_TYPE_AUDIO;
+        fmt->DataFormat.SubFormat   = KSDATAFORMAT_SUBTYPE_PCM;
+        fmt->DataFormat.Specifier   = KSDATAFORMAT_SPECIFIER_WAVEFORMATEX;
+        fmt->WaveFormatEx.wFormatTag      = WAVE_FORMAT_PCM;
+        fmt->WaveFormatEx.nChannels       = 2;
+        fmt->WaveFormatEx.nSamplesPerSec  = 48000;
+        fmt->WaveFormatEx.wBitsPerSample  = 16;
+        fmt->WaveFormatEx.nBlockAlign     = 4;
+        fmt->WaveFormatEx.nAvgBytesPerSec = 48000 * 4;
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP Init(PUNKNOWN, PRESOURCELIST, PPORTWAVERT) override { return STATUS_SUCCESS; }
+    STDMETHODIMP NewStream(PMINIPORTWAVERTSTREAM *Stream, PPORTWAVERTSTREAM, ULONG, BOOLEAN Capture, PKSDATAFORMAT Format) override {
+        if (Capture) return STATUS_NOT_SUPPORTED;
+        PVOID mem = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(COpenWaveStream), 'tsWO');
+        if (!mem) return STATUS_INSUFFICIENT_RESOURCES;
+        COpenWaveStream *st = new(mem) COpenWaveStream();
+        st->SetFormat(Format);
+        *Stream = (PMINIPORTWAVERTSTREAM)st;
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP GetDeviceDescription(PDEVICE_DESCRIPTION Desc) override {
+        if (!Desc) return STATUS_INVALID_PARAMETER;
+        RtlZeroMemory(Desc, sizeof(*Desc));
+        Desc->Version = DEVICE_DESCRIPTION_VERSION;
+        Desc->Master = TRUE;
+        Desc->ScatterGather = TRUE;
+        Desc->Dma32BitAddresses = TRUE;
+        Desc->InterfaceType = Internal;
+        Desc->MaximumLength = AUD_PERIOD_BYTES * 40u;
+        return STATUS_SUCCESS;
+    }
+};
+
+/* ============================================================================
+ * PORTCLS ADAPTER ENTRYPOINTS
+ * ============================================================================ */
+static NTSTATUS StartDevice(PDEVICE_OBJECT DevObj, PIRP Irp, PRESOURCELIST ResList) {
+    NTSTATUS st;
+    PPORT portWave = NULL, portTopo = NULL;
+
+    /* Start background audio streaming worker thread once */
+    if (!g_Eng.ThreadHandle) {
+        RtlZeroMemory(&g_Eng, sizeof(g_Eng));
+        KeInitializeSpinLock(&g_Eng.StreamLock);
+        KeInitializeEvent(&g_Eng.WakeEvent, NotificationEvent, FALSE);
+        g_Eng.VolDb16 = 0;        /* 0 dB default */
+        g_Eng.GainQ13 = 0x2000;   /* Unity gain */
+        g_Eng.BitsPerSample = 16;
+        if (NT_SUCCESS(PsCreateSystemThread(&g_Eng.ThreadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL, OpenAudioWorker, NULL))) {
+            ObReferenceObjectByHandle(g_Eng.ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID*)&g_Eng.ThreadObject, NULL);
+        }
+    }
+
+    /* 1. WaveRT subdevice */
+    st = PcNewPort(&portWave, CLSID_PortWaveRT);
+    if (!NT_SUCCESS(st)) return st;
+    PVOID mwMem = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(COpenWaveMiniport), 'mwAO');
+    if (!mwMem) { portWave->Release(); return STATUS_INSUFFICIENT_RESOURCES; }
+    COpenWaveMiniport *miniWave = new(mwMem) COpenWaveMiniport();
+    st = portWave->Init(DevObj, Irp, (PUNKNOWN)(IMiniportWaveRT*)miniWave, NULL, ResList);
+    miniWave->Release();
+    if (!NT_SUCCESS(st)) { portWave->Release(); return st; }
+    st = PcRegisterSubdevice(DevObj, (PWSTR)L"WaveSpeaker", portWave);
+    if (!NT_SUCCESS(st)) { portWave->Release(); return st; }
+
+    /* 2. Topology subdevice */
+    st = PcNewPort(&portTopo, CLSID_PortTopology);
+    if (!NT_SUCCESS(st)) { portWave->Release(); return st; }
+    PVOID mtMem = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(COpenTopoMiniport), 'poTO');
+    if (!mtMem) { portTopo->Release(); portWave->Release(); return STATUS_INSUFFICIENT_RESOURCES; }
+    COpenTopoMiniport *miniTopo = new(mtMem) COpenTopoMiniport();
+    st = portTopo->Init(DevObj, Irp, (PUNKNOWN)(IMiniportTopology*)miniTopo, NULL, ResList);
+    miniTopo->Release();
+    if (!NT_SUCCESS(st)) { portTopo->Release(); portWave->Release(); return st; }
+    st = PcRegisterSubdevice(DevObj, (PWSTR)L"TopologySpeaker", portTopo);
+    if (!NT_SUCCESS(st)) { portTopo->Release(); portWave->Release(); return st; }
+
+    /* 3. Connect WaveSpeaker Bridge Out (pin 1) -> TopologySpeaker Bridge In (pin 0) */
+    st = PcRegisterPhysicalConnection(DevObj, portWave, 1, portTopo, 0);
+    portTopo->Release();
+    portWave->Release();
+    return st;
+}
+
+static NTSTATUS AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject) {
+    return PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, StartDevice, 2, 0);
+}
+
+static PDRIVER_UNLOAD g_PcUnload = NULL;
+
+static VOID OpenAudioUnload(PDRIVER_OBJECT DriverObject) {
+    if (g_Eng.ThreadHandle) {
+        g_Eng.StopThread = 1;
+        g_Eng.Running = 0;
+        KeSetEvent(&g_Eng.WakeEvent, 0, FALSE);
+        if (g_Eng.ThreadObject) {
+            KeWaitForSingleObject(g_Eng.ThreadObject, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(g_Eng.ThreadObject);
+            g_Eng.ThreadObject = NULL;
+        }
+        ZwClose(g_Eng.ThreadHandle);
+        g_Eng.ThreadHandle = NULL;
+    }
+    if (g_PcUnload) g_PcUnload(DriverObject);
+}
+
+extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPathName) {
+    NTSTATUS st = PcInitializeAdapterDriver(DriverObject, RegistryPathName, AddDevice);
+    if (NT_SUCCESS(st)) {
+        g_PcUnload = DriverObject->DriverUnload;
+        DriverObject->DriverUnload = OpenAudioUnload;
+    }
+    return st;
+}

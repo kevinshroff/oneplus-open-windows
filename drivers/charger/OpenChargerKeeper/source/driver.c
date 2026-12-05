@@ -580,6 +580,69 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
             status = STATUS_BUFFER_TOO_SMALL;
         }
         goto done;
+    } else if(code == IOCTL_CK_AUDIO_SUBMIT){
+        /* Input: [0] Flags (1=StreamOn+Reset, 2=StreamOff), [4] SlotOff, [8] ByteLen, [12] MapHandle, [16] EpPort, [20..] PCM */
+        /* Output: [0] BufSubCount, [4] BufDoneCount, [8] InFlight, [12] Status */
+        if(Owner && Owner->FrpcBuf && inBytes >= 20u && outBytes >= 16u){
+            PVOID inBuf = NULL, outBuf = NULL;
+            status = WdfRequestRetrieveInputBuffer(request, inBytes, &inBuf, NULL);
+            if(NT_SUCCESS(status)) status = WdfRequestRetrieveOutputBuffer(request, 16u, &outBuf, NULL);
+            if(NT_SUCCESS(status) && inBuf && outBuf){
+                const uint8_t *ib = (const uint8_t*)inBuf;
+                uint32_t flags   = *(const uint32_t*)(ib + 0);
+                uint32_t slotOff = *(const uint32_t*)(ib + 4);
+                uint32_t byteLen = *(const uint32_t*)(ib + 8);
+                uint32_t mapH    = *(const uint32_t*)(ib + 12);
+                uint32_t epPort  = *(const uint32_t*)(ib + 16);
+                uint32_t stOut   = 0u;
+                if(flags & 1u){
+                    Owner->Glink.Aud.StreamMode   = 1u;
+                    Owner->Glink.Aud.BufSubCount  = 0u;
+                    Owner->Glink.Aud.BufDoneCount = 0u;
+                } else if(flags & 2u){
+                    Owner->Glink.Aud.StreamMode   = 0u;
+                }
+                if(byteLen > 0u){
+                    if(inBytes >= 20u + byteLen && slotOff <= Owner->FrpcBufSize && byteLen <= Owner->FrpcBufSize - slotOff){
+                        uint8_t wr[68];
+                        RtlCopyMemory((uint8_t*)Owner->FrpcBuf + slotOff, ib + 20u, byteLen);
+                        KeMemoryBarrier();
+                        RtlZeroMemory(wr, sizeof(wr));
+                        *(uint32_t*)(wr + 0)  = (6u << 4) | (68u << 8);
+                        *(uint32_t*)(wr + 4)  = 2u | (3u << 8);
+                        *(uint32_t*)(wr + 8)  = 0x2001u;
+                        *(uint32_t*)(wr + 12) = epPort;
+                        *(uint32_t*)(wr + 16) = 0x80000000u + Owner->Glink.Aud.BufSubCount;
+                        *(uint32_t*)(wr + 20) = 0x0400100Au;
+                        *(uint32_t*)(wr + 24) = 0x10000000u + slotOff;
+                        *(uint32_t*)(wr + 28) = 1u;
+                        *(uint32_t*)(wr + 32) = mapH;
+                        *(uint32_t*)(wr + 36) = byteLen;
+                        if(CkAudEnqueueTx(&Owner->Glink.Aud, wr, 68u)){
+                            Owner->Glink.Aud.BufSubCount++;
+                        } else {
+                            stOut = 1u;
+                        }
+                    } else {
+                        stOut = 2u;
+                    }
+                }
+                Pump();
+                {
+                    uint32_t *ob = (uint32_t*)outBuf;
+                    uint32_t sub = Owner->Glink.Aud.BufSubCount;
+                    uint32_t don = Owner->Glink.Aud.BufDoneCount;
+                    ob[0] = sub;
+                    ob[1] = don;
+                    ob[2] = (sub >= don) ? (sub - don) : 0u;
+                    ob[3] = stOut;
+                    info = 16u;
+                }
+            }
+        } else {
+            status = STATUS_INVALID_PARAMETER;
+        }
+        goto done;
     } else if(code == IOCTL_CK_GPR_SEND){
         if(Owner && inBytes >= 24u && inBytes <= CK_AUD_BUF){
             PVOID inBuf = NULL;

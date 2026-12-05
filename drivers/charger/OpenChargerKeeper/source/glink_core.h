@@ -84,6 +84,7 @@ typedef struct {
     uint32_t TxHead, TxTail;
     CK_AUD_SLOT TxQ[CK_AUD_QSLOTS];
     uint32_t RxHead, RxTail, RxDrops;
+    uint32_t StreamMode, BufSubCount, BufDoneCount;
     CK_AUD_SLOT RxQ[CK_AUD_QSLOTS];
     CK_REMOTE_INTENT Remote[CK_AUD_INTENTS];
     struct {
