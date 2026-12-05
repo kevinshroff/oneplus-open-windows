@@ -25,21 +25,17 @@ DefinitionBlock ("OpenUsbHost.aml", "SSDT", 2, "OPEN  ", "USBHOST ", 0x00000001)
                 Return (0x0F)
             }
 
-            Method (_CRS, 0, NotSerialized)
+            Name (_CRS, ResourceTemplate ()
             {
-                Name (RBUF, ResourceTemplate ()
+                Memory32Fixed (ReadWrite,
+                    0x0A600000,         // SM8550 DWC3 xHCI MMIO base
+                    0x000FFFFF,         // 1 MiB DWC3 window
+                    )
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, )
                 {
-                    Memory32Fixed (ReadWrite,
-                        0x0A600000,         // SM8550 DWC3 xHCI MMIO base
-                        0x000FFFFF,         // 1 MiB DWC3 window
-                        )
-                    Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, )
-                    {
-                        0x000000A5,         // GIC SPI 133 + 32 = 165 (SM8550 DWC3 xHCI IRQ)
-                    }
-                })
-                Return (RBUF)
-            }
+                    0x000000A5,         // GIC SPI 133 + 32 = 165 (SM8550 DWC3 xHCI IRQ)
+                }
+            })
         }
     }
 }

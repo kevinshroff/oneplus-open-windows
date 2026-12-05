@@ -19,7 +19,7 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 - **Current state:** `OpenAudio.sys` (PortCls WaveRT + Topology) provides speaker playback (`WR_SH_MEM_EP -> GAIN -> TDM_SINK 0x0700100E`) and master volume/mute.
 - **Concrete path:**
-  1. Probe the ADSP AudioReach capture path over `adsp_apps`: `CODEC_DMA_SOURCE (0x07001023)` / `VA_MACRO` (DMICs) or `TX_MACRO` (`WCD9385` SoundWire ADC) -> `GAIN (0x07001002)` -> `RD_SH_MEM_EP (0x07001001)`.
+  1. **Stock DT hardware:** `WCD938x` (`wcd938x_codec`, `wcd938x_rx_slave`, `wcd938x_tx_slave` over SoundWire, analog mic + MIC BIAS + TX/VA SoundWire routes). Probe the ADSP AudioReach capture path over `adsp_apps`: `CODEC_DMA_SOURCE (0x07001023)` / `TX_MACRO` / `VA_MACRO` -> `GAIN (0x07001002)` -> `RD_SH_MEM_EP (0x07001001)`.
   2. Vote LPASS VA/TX PRM clocks and map a dedicated 16 KB capture ring in `FrpcBuf` (or a second 64 KB SMMU page-table range at IOVA `0x10010000` on `CB 11/12`).
   3. Extend `OpenAudio.sys` with a second WaveRT + Topology pair (`WaveMic` / `TopologyMic`, `KSNODETYPE_MICROPHONE`, `KSCATEGORY_CAPTURE`, 48 kHz 16-bit mono/stereo) streaming `DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2` into the WaveRT capture ring.
 
@@ -29,7 +29,7 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 - **Current state:** WCN7850 Wi-Fi 7 (`802.11ax`) is already working cleanly with `OpenWcnSleepClk.sys` supplying the PMK8550 GPIO3 32.768 kHz `sleep_clk` (which is shared with the WCN7850 Bluetooth core!).
 - **Concrete path:**
-  1. Confirm the OnePlus Open stock DT Bluetooth UART (`qupv3_se*_uart`, typically SE7/SE14 on SM8550) and `BT_EN` GPIO + VREG rails (`L15B` / `S10B` / `L19B`, already powered for WCN7850 WLAN!).
+  1. **Stock DT hardware:** `qupv3_se14_4uart` (`qcom,qup_uart@0x00898000`, QUPv3 SE14 4-wire UART with RTS/CTS) + `bluetooth: bt-qca-converged` (`qcom,bt-en-gpio`) + shared WCN7850 VREG rails and PMK8550 GPIO3 32.768 kHz `sleep_clk` (already driven by `OpenWcnSleepClk.sys`).
   2. Implement a minimal HCI-UART bring-up helper (or ACPI `UART` + `BTH0` node for Windows inbox `SerialHci` / `BthMini` / Qualcomm `qcabt` driver) that pulses `BT_EN`, negotiates H4 baudrate (`115200 -> 3.2 Mbps`), downloads WCN7850 Bluetooth firmware (`hpbtfw21.tlv`) and NVM (`hpnv21.bin`), and hands off the H4 transport to the Windows Bluetooth stack.
   3. Verify Bluetooth discovery, A2DP audio sink pairing, and BLE HID mouse/keyboard input.
 
