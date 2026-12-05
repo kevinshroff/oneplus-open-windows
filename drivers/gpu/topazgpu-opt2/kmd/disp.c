@@ -1896,13 +1896,65 @@ static NTSTATUS APIENTRY BlSet(HANDLE Ctx, UCHAR Pct)
     return done ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
 }
 
+static BOOLEAN DsiDcsShort(UCHAR Cmd)
+{
+    ULONG ctrl, dma, trig, i;
+    BOOLEAN done = FALSE;
+
+    if (g_Dsi == NULL || g_BlVa == NULL) {
+        return FALSE;
+    }
+    RtlFillMemory(g_BlVa, 64, 0xFF);
+    g_BlVa[0] = Cmd;
+    g_BlVa[1] = 0x00;
+    g_BlVa[2] = 0x05;                           /* DCS short write, 0 params, VC 0 */
+    g_BlVa[3] = 0xC0;                           /* last, short */
+    KeMemoryBarrier();
+    ctrl = DsiRd(DSI_CTRL);
+    trig = DsiRd(DSI_TRIG_CTRL);
+    if ((trig & 7) != 4) {
+        DsiWr(DSI_TRIG_CTRL, (trig & ~7u) | 4);
+    }
+    DsiWr(DSI_CTRL, ctrl | 4 | 1);
+    DsiWr(DSI_INT_CTRL, DsiRd(DSI_INT_CTRL) | 1);
+    DsiWr(DSI_TPG_CTRL, 0);
+    DsiWr(DSI_DMA_CMD_OFFSET, g_BlPa.LowPart);
+    DsiWr(DSI_DMA_CMD_LENGTH, 4);
+    dma = DsiRd(DSI_CMD_DMA_CTRL);
+    DsiWr(DSI_DMA_SW_TRIGGER, 1);
+    for (i = 0; i < 50; i++) {
+        if (DsiRd(DSI_INT_CTRL) & 1) {
+            done = TRUE;
+            break;
+        }
+        KeStallExecutionProcessor(1000);
+    }
+    DsiWr(DSI_INT_CTRL, DsiRd(DSI_INT_CTRL) | 1);
+    DsiWr(DSI_CMD_DMA_CTRL, dma);
+    DsiWr(DSI_CTRL, ctrl);
+    if (trig != DsiRd(DSI_TRIG_CTRL)) {
+        DsiWr(DSI_TRIG_CTRL, trig);
+    }
+    return done;
+}
+
+static VOID BlSleepMs(ULONG Ms)
+{
+    LARGE_INTEGER dt;
+    dt.QuadPart = -10000LL * (LONGLONG)Ms;
+    KeDelayExecutionThread(KernelMode, FALSE, &dt);
+}
+
 /* v0.45.6: Windows turning the screen off only hides the source; the panel kept its backlight and
-   showed the last framebuffer picture (the boot spinner). Backlight 0 on hide, the user level on show. */
+   showed the last framebuffer picture (the boot spinner). Backlight 0 on hide, the user level on show.
+   With C:\topaz\panel.dcs_sleep present, also send true MIPI DCS 0x28/0x10 (Display Off / Sleep In)
+   and 0x11/0x29 (Sleep Out / Display On) to power down the OLED DDIC during screen-off / Modern Standby. */
+static BOOLEAN g_PanelSleeping;
 static VOID BlPanel(BOOLEAN On)
 {
     UCHAR cmd[3];
     ULONG level = BlLevel(g_Brightness);
-    BOOLEAN done;
+    BOOLEAN done, dcsSleep = FileExists(L"\\??\\C:\\topaz\\panel.dcs_sleep");
 
     if (g_Dsi == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
@@ -1916,7 +1968,27 @@ static VOID BlPanel(BOOLEAN On)
     cmd[1] = (UCHAR)(level >> 8);
     cmd[2] = (UCHAR)level;
     KeWaitForSingleObject(&g_BlLock, Executive, KernelMode, FALSE, NULL);
-    done = DsiDcsLong(cmd, sizeof(cmd));
+    if (!On) {
+        done = DsiDcsLong(cmd, sizeof(cmd));
+        if (dcsSleep && !g_PanelSleeping) {
+            BOOLEAN d28 = DsiDcsShort(0x28);    /* DCS Display Off */
+            BlSleepMs(20);
+            BOOLEAN d10 = DsiDcsShort(0x10);    /* DCS Enter Sleep Mode */
+            BlSleepMs(120);
+            g_PanelSleeping = TRUE;
+            LogPrint("panel dcs sleep-in: 0x28=%d 0x10=%d\n", d28 ? 1 : 0, d10 ? 1 : 0);
+        }
+    } else {
+        if (g_PanelSleeping) {
+            BOOLEAN d11 = DsiDcsShort(0x11);    /* DCS Exit Sleep Mode */
+            BlSleepMs(120);
+            BOOLEAN d29 = DsiDcsShort(0x29);    /* DCS Display On */
+            BlSleepMs(20);
+            g_PanelSleeping = FALSE;
+            LogPrint("panel dcs sleep-out: 0x11=%d 0x29=%d\n", d11 ? 1 : 0, d29 ? 1 : 0);
+        }
+        done = DsiDcsLong(cmd, sizeof(cmd));
+    }
     KeReleaseMutex(&g_BlLock, FALSE);
     LogPrint("panel %s (backlight 0x%03x): %s\n", On ? "on" : "off", level, done ? "done" : "NO DONE");
 }
@@ -2034,5 +2106,6 @@ VOID DispSurveyMdp(VOID)
     MmUnmapIoSpace((PVOID)smmu, 0x2000);
 }
 
-/* GPU governor UI floor: interrupt time of the last completed flip */
+/* GPU governor UI floor: interrupt time of the last completed flip + monotonic flip counter */
 LONG64 DispLastFlipTime(VOID) { return g_LastFlipDone; }
+LONG   DispFlipSeq(VOID)      { return g_FlipSeq; }

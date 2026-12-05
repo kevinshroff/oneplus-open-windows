@@ -57,6 +57,8 @@ typedef struct {
     volatile LONG  GainDirty;
     volatile LONG  VolDb16;       /* 1/65536 dB (-96*65536 .. 0) */
     volatile LONG  Muted;
+    volatile LONG  PowerD3;       /* 0=D0 active, 1=D3 sleep (TFA9873 PWDN=1) */
+    volatile LONG  PowerDirty;
 
     KSPIN_LOCK     StreamLock;
     PUCHAR         RingVA;
@@ -407,6 +409,14 @@ static void OpenAudioWorker(PVOID Context) {
             if (!InitAudioHardware(hCk)) {
                 SleepMs(500);
                 continue;
+            }
+        }
+
+        if (InterlockedExchange(&g_Eng.PowerDirty, 0) != 0) {
+            ULONG addrs[3] = { 0x34u, 0x35u, 0x36u };
+            ULONG reg0 = g_Eng.PowerD3 ? 0x4299u : 0x4298u; /* bit 0 = PWDN */
+            for (int idx = 0; idx < 3; idx++) {
+                TfaCmd(hCk, 3, addrs[idx], 0x00, reg0);
             }
         }
 
@@ -828,7 +838,7 @@ public:
     }
 };
 
-class COpenWaveMiniport : public IMiniportWaveRT {
+class COpenWaveMiniport : public IMiniportWaveRT, public IPowerNotify {
     LONG m_Ref;
 public:
     COpenWaveMiniport() : m_Ref(1) {}
@@ -839,8 +849,20 @@ public:
             AddRef();
             return STATUS_SUCCESS;
         }
+        if (IsEqualGUIDAligned(iid, IID_IPowerNotify)) {
+            *ppv = (IPowerNotify*)this;
+            AddRef();
+            return STATUS_SUCCESS;
+        }
         *ppv = NULL;
         return STATUS_NOINTERFACE;
+    }
+    STDMETHODIMP_(VOID) PowerChangeNotify(POWER_STATE NewState) override {
+        LONG d3 = (NewState.DeviceState != PowerDeviceD0) ? 1 : 0;
+        if (d3) g_Eng.Running = 0;
+        InterlockedExchange(&g_Eng.PowerD3, d3);
+        InterlockedExchange(&g_Eng.PowerDirty, 1);
+        KeSetEvent(&g_Eng.WakeEvent, 0, FALSE);
     }
     STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&m_Ref); }
     STDMETHODIMP_(ULONG) Release() override {

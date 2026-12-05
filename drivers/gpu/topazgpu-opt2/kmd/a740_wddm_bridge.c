@@ -401,6 +401,7 @@ static const ULONG g_GpuMhz[10] = { 0, 125, 220, 295, 348, 401, 475, 550, 615, 6
 #define DCVS_MAX_IDX 9
 #define DCVS_UI_IDX 9                                  /* 680 MHz + DDR BW 9 floor while DWM flips frames (+200 ms); ~113 fps at 120 Hz */
 LONG64 DispLastFlipTime(VOID);
+LONG   DispFlipSeq(VOID);
 static PEX_TIMER g_DcvsTimer;
 static volatile LONG g_DcvsSamples, g_DcvsBusy, g_DcvsTimerOn, g_DcvsStop;
 static KEVENT g_DcvsKickEv;
@@ -483,7 +484,8 @@ static BOOLEAN DcvsVote(ULONG Gi)
 static VOID DcvsThread(PVOID Ctx)
 {
     LARGE_INTEGER dt;
-    ULONG quiet = 0, idleWins = 0;
+    ULONG quiet = 0, idleWins = 0, fastWins = 0, uiHoldWins = 0;
+    LONG prevFlips = DispFlipSeq();
     UNREFERENCED_PARAMETER(Ctx);
     while (!g_DcvsStop) {
         if (!g_DcvsTimerOn) {                                   /* parked: wait for the next submit */
@@ -493,17 +495,34 @@ static VOID DcvsThread(PVOID Ctx)
             InterlockedExchange(&g_DcvsTimerOn, 1);
             ExSetTimer(g_DcvsTimer, -20000LL, 20000LL, NULL);   /* 2 ms, high resolution */
             idleWins = 0;
+            fastWins = 0;
+            uiHoldWins = 0;
+            prevFlips = DispFlipSeq();
         }
         dt.QuadPart = -480000LL;                                /* 48 ms window */
         KeDelayExecutionThread(KernelMode, FALSE, &dt);
         {
             LONG n = InterlockedExchange(&g_DcvsSamples, 0), busy = InterlockedExchange(&g_DcvsBusy, 0);
+            LONG curFlips = DispFlipSeq();
+            LONG df = curFlips - prevFlips;
+            prevFlips = curFlips;
             ULONG cur = (ULONG)g_DcvsIdx, want = 1, pm = n ? (ULONG)busy * 1000u / (ULONG)n : 0;
             ULONGLONG target = (ULONGLONG)g_GpuMhz[cur] * pm / 650u;   /* MHz that would make it ~65 % busy */
             g_DcvsBusyPm = (LONG)pm;
             while (want < DCVS_MAX_IDX && g_GpuMhz[want] < target) want++;
-            if ((LONG64)KeQueryInterruptTime() - DispLastFlipTime() < 2000000LL && want < DCVS_UI_IDX) {
-                want = DCVS_UI_IDX;                            /* UI is animating: DWM latency matters more than busy % */
+            /* Gate 680 MHz UI floor on sustained high-rate animation (>= ~45 fps: >=3 flips/48ms, or >=2 flips for 2 consecutive windows)
+               so blinking cursors and 24/30 fps video stay cool at natural busy-scaled GPU clocks. */
+            if (df >= 3) {
+                fastWins = 2;
+                uiHoldWins = 4;                                 /* ~192 ms hold */
+            } else if (df >= 2) {
+                if (++fastWins >= 2) uiHoldWins = 4;
+            } else {
+                fastWins = 0;
+                if (uiHoldWins > 0) uiHoldWins--;
+            }
+            if (uiHoldWins > 0 && want < DCVS_UI_IDX) {
+                want = DCVS_UI_IDX;                            /* UI is animating smoothly: prioritize 120 Hz latency */
             }
             if (pm >= 900 && want < cur + 2) want = cur + 2 > DCVS_MAX_IDX ? DCVS_MAX_IDX : cur + 2;
             if (want > cur) quiet = 0;

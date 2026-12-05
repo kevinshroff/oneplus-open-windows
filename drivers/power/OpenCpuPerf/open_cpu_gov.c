@@ -64,7 +64,7 @@ static KEVENT g_Stop;
 static PKTHREAD g_Thread;
 static ULONG g_PeriodMs = 20;
 static ULONG g_UiBoost = 1;
-static ULONG g_ThermalCap = 1;
+static ULONG g_ThermalCap = 0; /* Opt-in via Parameters\ThermalCap=1 until TSENS0 0x0C263000 is verified live */
 static volatile UCHAR *g_Tsens0;
 static LONG  g_LastMaxDeciC;
 static ULONG g_ThermLevel;   /* 0=cool, 1=warm(>=75C), 2=hot(>=85C) */
