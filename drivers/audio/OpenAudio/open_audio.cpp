@@ -206,7 +206,7 @@ static BOOLEAN InitAudioHardware(HANDLE h) {
         if (ret >= 44) RtlCopyMemory(&bufSize, hrsp + 40, 4);
     }
 
-    /* 3. Mux GPIO 121..124 (i2s1) + PRM LPASS core + 3.072 MHz SEC_MI2S_IBIT (0x102) */
+    /* 3. Mux GPIO 121..124 (i2s1/tdm1) + PRM LPASS core + 3.072 MHz SEC_TDM_IBIT (0x202) */
     TfaCmd(h, 1, 0x34, 0, 0);
     {
         UCHAR pay[32]; ULONG p = 0;
@@ -216,7 +216,7 @@ static BOOLEAN InitAudioHardware(HANDLE h) {
     {
         UCHAR pay[48]; ULONG p = 0;
         PHdr(pay, &p, 2u, 0x0800102Cu, 20u);
-        W32(pay, &p, 1u); W32(pay, &p, 0x102u); W32(pay, &p, 3072000u); W32(pay, &p, 1u); W32(pay, &p, 0u);
+        W32(pay, &p, 1u); W32(pay, &p, 0x202u); W32(pay, &p, 3072000u); W32(pay, &p, 1u); W32(pay, &p, 0u);
         if (SendGpr(h, 2u, 0x0100100Fu, pay, p) != 0) return FALSE;
     }
 
@@ -239,7 +239,7 @@ static BOOLEAN InitAudioHardware(HANDLE h) {
         Pad8(pay, &p);
         PHdr(pay, &p, 1u, 0x08001002u, 56u); W32(pay, &p, 2u);
         W32(pay, &p, AUD_SG1); W32(pay, &p, AUD_CT1); W32(pay, &p, 2u); W32(pay, &p, 0x07001000u); W32(pay, &p, AUD_M_EP); W32(pay, &p, 0x07001002u); W32(pay, &p, AUD_M_GN);
-        W32(pay, &p, AUD_SG2); W32(pay, &p, AUD_CT2); W32(pay, &p, 1u); W32(pay, &p, 0x0700100Au); W32(pay, &p, AUD_M_I2S);
+        W32(pay, &p, AUD_SG2); W32(pay, &p, AUD_CT2); W32(pay, &p, 1u); W32(pay, &p, 0x0700100Eu); W32(pay, &p, AUD_M_I2S);
         Pad8(pay, &p);
         PHdr(pay, &p, 1u, 0x08001003u, 80u); W32(pay, &p, 3u);
         W32(pay, &p, AUD_M_EP);  W32(pay, &p, 1u); W32(pay, &p, 0x08001015u); W32(pay, &p, 8u); W32(pay, &p, 0u); W32(pay, &p, 1u);
@@ -253,7 +253,7 @@ static BOOLEAN InitAudioHardware(HANDLE h) {
         if (SendGpr(h, 1u, 0x01001000u, pay, p) != 0) return FALSE;
     }
 
-    /* Configure matched 48 kHz 32-bit stereo on M_EP and M_I2S (LPAIF=0, INTF=1, SD1=2, WS_SRC=1) */
+    /* Configure matched 48 kHz 32-bit stereo on M_EP and Secondary TDM_SINK (LPAIF=0, INTF=1, 2x32b, long FSYNC, 1-cycle delay) */
     {
         UCHAR pay[64]; ULONG p = 0;
         PHdr(pay, &p, AUD_M_EP, 0x0800100Cu, 32u);
@@ -263,8 +263,14 @@ static BOOLEAN InitAudioHardware(HANDLE h) {
         SendGpr(h, AUD_M_EP, 0x01001006u, pay, p);
     }
     {
-        UCHAR pay[32]; ULONG p = 0;
-        PHdr(pay, &p, AUD_M_I2S, 0x08001019u, 12u); W32(pay, &p, 0u); W32(pay, &p, 1u); W16(pay, &p, 2); W16(pay, &p, 1); Pad8(pay, &p);
+        UCHAR pay[64]; ULONG p = 0;
+        PHdr(pay, &p, AUD_M_I2S, 0x0800101Au, 28u);
+        W32(pay, &p, 0u); W32(pay, &p, 1u);            /* lpaif_type=0 (LPAIF), intf_idx=1 (Secondary) */
+        W16(pay, &p, 1);  W16(pay, &p, 1);             /* sync_src=INTERNAL, ctrl_data_out_enable=1 */
+        W32(pay, &p, 0x3u);                            /* slot_mask: slots 0,1 */
+        W16(pay, &p, 2);  W16(pay, &p, 32);            /* nslots_per_frame=2, slot_width=32 */
+        W16(pay, &p, 1);  W16(pay, &p, 0); W16(pay, &p, 1); W16(pay, &p, 0); /* LONG sync, no invert, 1-cycle delay */
+        Pad8(pay, &p);
         SendGpr(h, 1u, 0x01001006u, pay, p);
     }
     {
@@ -281,6 +287,21 @@ static BOOLEAN InitAudioHardware(HANDLE h) {
     {
         UCHAR sg[32]; ULONG p = 0;
         PHdr(sg, &p, 1u, 0x08001005u, 12u); W32(sg, &p, 2u); W32(sg, &p, AUD_SG1); W32(sg, &p, AUD_SG2); Pad8(sg, &p);
+        if (SendGpr(h, 1u, 0x01001001u, sg, p) != 0) return FALSE;
+        if (SendGpr(h, 1u, 0x01001002u, sg, p) != 0) return FALSE;
+        /* Re-vote Secondary TDM IBIT clock (0x202) after endpoint is open so FSYNC locks cleanly */
+        SendGpr(h, 1u, 0x01001003u, sg, p);
+        {
+            UCHAR clk[32]; ULONG cp = 0;
+            PHdr(clk, &cp, 2u, 0x0800102Cu, 8u); W32(clk, &cp, 1u); W32(clk, &cp, 0x202u);
+            SendGpr(h, 2u, 0x01001010u, clk, cp);
+        }
+        {
+            UCHAR clk[48]; ULONG cp = 0;
+            PHdr(clk, &cp, 2u, 0x0800102Cu, 20u);
+            W32(clk, &cp, 1u); W32(clk, &cp, 0x202u); W32(clk, &cp, 3072000u); W32(clk, &cp, 1u); W32(clk, &cp, 0u);
+            SendGpr(h, 2u, 0x0100100Fu, clk, cp);
+        }
         if (SendGpr(h, 1u, 0x01001001u, sg, p) != 0) return FALSE;
         if (SendGpr(h, 1u, 0x01001002u, sg, p) != 0) return FALSE;
     }
@@ -869,8 +890,8 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DevObj, PIRP Irp, PRESOURCELIST ResLi
         RtlZeroMemory(&g_Eng, sizeof(g_Eng));
         KeInitializeSpinLock(&g_Eng.StreamLock);
         KeInitializeEvent(&g_Eng.WakeEvent, NotificationEvent, FALSE);
-        g_Eng.VolDb16 = 0;        /* 0 dB default */
-        g_Eng.GainQ13 = 0x2000;   /* Unity gain */
+        g_Eng.VolDb16 = -18 * 65536; /* -18 dB sane default (avoids startling full-scale output) */
+        g_Eng.GainQ13 = (LONG)CalcGainQ13(g_Eng.VolDb16, 0);
         g_Eng.BitsPerSample = 16;
         if (NT_SUCCESS(PsCreateSystemThread(&g_Eng.ThreadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL, OpenAudioWorker, NULL))) {
             ObReferenceObjectByHandle(g_Eng.ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID*)&g_Eng.ThreadObject, NULL);
