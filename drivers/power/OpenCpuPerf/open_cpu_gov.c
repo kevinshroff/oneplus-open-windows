@@ -203,16 +203,7 @@ static VOID GovThread(PVOID Ctx)
         }
         if (!NT_SUCCESS(ZwQuerySystemInformation(SystemProcessorPerformanceInformation, cur, sizeof(cur), &ret)))
             continue;
-        /* Sample TSENS0 every ~1 second for closed-loop thermal ceiling */
-        if (g_ThermalCap && g_Tsens0 && (n % (1000 / g_PeriodMs)) == 0) {
-            LONG t = ReadTsensMaxDeciC();
-            if (t > 0) {
-                g_LastMaxDeciC = t;
-                if (t >= 850)      g_ThermLevel = 2;
-                else if (t >= 750) g_ThermLevel = (g_ThermLevel < 1) ? 1 : g_ThermLevel;
-                else if (t <= 680) g_ThermLevel = 0;
-            }
-        }
+        /* TSENS0 0x0C263000 is TrustZone/XPU-protected on SM8550 (SEA 0x124) — never read from HLOS */
         /* Smart UI boost: require >= 2 consecutive flip ticks (>= 50 fps) and cool thermals */
         if (g_UiEv && KeReadStateEvent(g_UiEv)) {
             KeClearEvent(g_UiEv);
@@ -298,12 +289,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     g_PeriodMs = QueryDword(RegistryPath, L"PeriodMs", 20);
     if (g_PeriodMs < 10 || g_PeriodMs > 1000) g_PeriodMs = 20;
     g_UiBoost = QueryDword(RegistryPath, L"UiBoost", 1);
-    g_ThermalCap = QueryDword(RegistryPath, L"ThermalCap", 1);
-    if (g_ThermalCap) {
-        PHYSICAL_ADDRESS tpa;
-        tpa.QuadPart = TSENS0_PA;
-        g_Tsens0 = (volatile UCHAR *)MmMapIoSpaceEx(tpa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
-    }
+    g_ThermalCap = 0; /* TSENS0 0x0C263000 is TrustZone/XPU-protected on SM8550 (SEA 0x124) */
+    g_Tsens0 = NULL;
     if (KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) != NCPU) {
         Log("unexpected processor count %u - not starting\n", KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS));
         if (g_Log) ZwClose(g_Log);
@@ -346,7 +333,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&g_Thread, NULL);
     ZwClose(th);
     DriverObject->DriverUnload = Unload;
-    Log("governor v3 running, period %u ms (%s tick), ui boost %s (gated >=2 ticks), thermal cap %s\n",
+    Log("governor v3.2 running, period %u ms (%s tick), ui boost %s (gated >=2 ticks), thermal cap %s\n",
         g_PeriodMs, g_Tick ? "high-res" : "kernel-wait", g_UiEv ? "on" : "off", g_Tsens0 ? "on" : "off");
     return STATUS_SUCCESS;
 fail:
