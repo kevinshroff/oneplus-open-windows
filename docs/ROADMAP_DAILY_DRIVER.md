@@ -17,58 +17,46 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 ## 2. Microphone (Internal DMICs / WCD938x Capture)
 
-- **Current state:** `OpenAudio.sys` (PortCls WaveRT + Topology) provides speaker playback (`WR_SH_MEM_EP -> GAIN -> TDM_SINK 0x0700100E`) and master volume/mute.
-- **Concrete path:**
-  1. **Stock DT hardware:** `WCD938x` (`wcd938x_codec`, `wcd938x_rx_slave`, `wcd938x_tx_slave` over SoundWire, analog mic + MIC BIAS + TX/VA SoundWire routes). Probe the ADSP AudioReach capture path over `adsp_apps`: `CODEC_DMA_SOURCE (0x07001023)` / `TX_MACRO` / `VA_MACRO` -> `GAIN (0x07001002)` -> `RD_SH_MEM_EP (0x07001001)`.
-  2. Vote LPASS VA/TX PRM clocks and map a dedicated 16 KB capture ring in `FrpcBuf` (or a second 64 KB SMMU page-table range at IOVA `0x10010000` on `CB 11/12`).
-  3. Extend `OpenAudio.sys` with a second WaveRT + Topology pair (`WaveMic` / `TopologyMic`, `KSNODETYPE_MICROPHONE`, `KSCATEGORY_CAPTURE`, 48 kHz 16-bit mono/stereo) streaming `DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2` into the WaveRT capture ring.
+- **Current state:** `OpenAudio.sys` v1.0.0.25 (`ROOT\MEDIA\0000`, default on boot) provides **100% live-verified** speaker playback (`WR_SH_MEM_EP -> GAIN(0x2000) -> TDM_SINK 0x0700100E`, Q13 software volume/mute, 3x TFA9873 locked). The ADSP AudioReach capture graph (`CODEC_DMA_SOURCE 0x07001023` `lpaif_type=2 VA_MACRO, intf_idx=1` -> `GAIN 0x2000` -> `RD_SH_MEM_EP 0x07001001`) has been **live-verified** (`st=0x0` for OPEN/DMA/HW_MF/HW_FS/GAIN/RD_CFG/PREP/START + `0x05001005 DATA_BUFFER_DONE_V2` while speakers run).
+- **Remaining path:**
+  1. Vote LPASS VA_MACRO DMIC clock via PRM so `RD_SH_MEM_EP` returns live non-zero room audio PCM samples.
+  2. Extend `OpenAudio.sys` with a second WaveRT + Topology pair (`WaveMic` / `TopologyMic`, `KSNODETYPE_MICROPHONE_ARRAY`, `KSCATEGORY_CAPTURE`, 48 kHz 16-bit mono/stereo) streaming `DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2` into the WaveRT capture ring.
 
 ---
 
 ## 3. Bluetooth (WCN7850)
 
-- **Current state:** WCN7850 Wi-Fi 7 (`802.11ax`) is already working cleanly with `OpenWcnSleepClk.sys` supplying the PMK8550 GPIO3 32.768 kHz `sleep_clk` (which is shared with the WCN7850 Bluetooth core!). `drivers/bluetooth/OpenBtUart/OpenBtUart.asl` is authored and `iasl`-verified (0 errors/warnings/remarks) exposing `UR14` (`0x00898000`, GIC SPI 461 -> GSIV `0x01ED`) + `BTH0` (`UARTSerialBusV2`).
-- **Concrete path:**
-  1. **Stock DT hardware:** `qupv3_se14_4uart` (`serial@898000`, QUPv3 Wrap2 SE6 4-wire UART with RTS/CTS, GIC SPI 461, `GCC_QUPV3_WRAP2_S6_CLK`) + `bluetooth: bt-qca-converged` (`bt_kiwi`, `BT_EN` = TLMM GPIO 81, `WL_EN` = GPIO 80, `SW_CTRL` = GPIO 82) + shared WCN7850 VREG rails (`L15B`/`S4E`/`S4G`/`S6G`) and PMK8550 GPIO3 32.768 kHz `sleep_clk` (already driven by `OpenWcnSleepClk.sys`).
-  2. Implement a minimal HCI-UART bring-up helper (or ACPI `UART` + `BTH0` node for Windows inbox `SerialHci` / `BthMini` / Qualcomm `qcabt` driver) that pulses `BT_EN`, negotiates H4 baudrate (`115200 -> 3.2 Mbps`), downloads WCN7850 Bluetooth firmware (`hpbtfw21.tlv`) and NVM (`hpnv21.bin`), and hands off the H4 transport to the Windows Bluetooth stack.
-  3. Verify Bluetooth discovery, A2DP audio sink pairing, and BLE HID mouse/keyboard input.
+- **Current state:** WCN7850 Wi-Fi 7 (`802.11ax`) is working cleanly with `OpenWcnSleepClk.sys` supplying PMK8550 GPIO3 32.768 kHz `sleep_clk`. `drivers/bluetooth/OpenBtUart/OpenBtUart.asl` (`_HID QCOM0B14`, `_CID QCOM0C16` matching `qcuart8380.inf`, QUPv3 SE14 `0x00898000`, GSIV `0x01ED`) is **live-enumerated (`ACPI\QCOM0B14\E`) via `C:\Windows\System32\ACPITABL.DAT` by default on boot**.
+- **Remaining path:**
+  1. Enable `GCC_QUPV3_WRAP2_S6_CLK` and assert `BT_EN` (TLMM GPIO 81), then bind `qcuart8380.sys` + `qcbtfmuart_hsp8280.sys` + `hpbtfw21.tlv`/`hpnv21.bin` to the Windows Bluetooth stack.
+  2. Verify Bluetooth discovery, A2DP audio sink pairing, and BLE HID mouse/keyboard input.
 
 ---
 
 ## 4. Buttery 120 Hz Smoothness Across OS, Apps, and Chrome
 
-- **Current state (`docs/DISPLAY.md`):** Zero-copy Adreno 740 DWM scanout (`MDP VIG0+VIG1` via `CB 4`) + 120 Hz opt-in (`C:\topaz\panel.120hz`) + GPU DCVS + `OpenCpuGov` v2 already achieve **~87 fps (`11.4 ms`)** during 120 moves/s window drag (down from 39 fps).
+- **Current state (`docs/DISPLAY.md`):** **`topazgpu_opt2_v2.sys` is LIVE-VERIFIED & DEFAULT ON BOOT** (`ACPI\OPEN0515\0 OK`, `PACE 120 Hz`, `~116-117 vsync/s`, `GPU start OK (DWM exits 0)`), with zero-copy Adreno 740 DWM scanout (`MDP VIG0+VIG1` via `CB 4`) and gated `>= 45 fps` 680 MHz flip-boost.
 - **Remaining bottlenecks & fixes to reach locked 120.0 fps (`8.33 ms`) across OS & Chrome:**
   1. **Hardware MDSS VSYNC/TE IRQ (`disp.c`):** Replace the 1 ms software timer flip-poll with the real MDSS hardware interrupt (`INTF1` TE/PINGPONG_DONE), cutting `present -> flip done` latency from `5.5 ms` to `< 2 ms` and eliminating 1000 Hz software timer wakeups.
   2. **Hardware GPU Fence IRQ (`a740_wddm_bridge.c`):** Wire Adreno 740 `RBBM_INT_0` CP completion interrupts directly to `DxgkCbNotifyInterrupt` so GPU fences complete in microseconds instead of waiting on a 2 ms poll tick.
   3. **Chrome / Edge Hardware Composition:** Verify Chrome uses hardware D3D11/ANGLE (`ogpu_d3d10.dll` / DXVK / Turnip) rather than software SwiftShader/WARP (`chrome://gpu`), and ensure `WaitForVBlank` / swapchain presentation aligns cleanly to the 120 Hz TE phase.
-  4. **Make 120 Hz default** once hardware VSYNC + fence IRQs are verified across cold reboots.
 
 ---
 
 ## 5. Native ARM64 Battery Life & Cool Thermals (No Arbitrarily Getting Hot)
 
-- **Current state (`docs/POWER.md`):** Display-off idle is **~2.7 W**; `OpenCpuGov` v2 scales SM8550 EPSS clocks down to `307/499/595 MHz` at idle and GPU parks at `124.8 MHz`. Offline-verified artifacts ready for staged `Start=3` live testing:
-  - `drivers/power/OpenCpuPerf/open_cpu_gov.c` (v3.1, compiled & signed): gated sustained-animation UI boost (`>= 2` consecutive 20 ms flip ticks) + opt-in `TSENS0` ceiling (`ThermalCap=0` default until `0x0C263000` is safely probed live).
-  - `drivers/gpu/topazgpu-opt2/kmd/a740_wddm_bridge.c` + `disp.c` (compiled): gated GPU 680 MHz flip-boost on sustained high-rate flips (`>= 45 fps`), keeping idle and 24/30 fps video on natural busy-scaled clocks.
-  - `drivers/power/OpenPowerLpi/OpenPowerLpi.asl` (`iasl` 0 errors/warnings/remarks): exact SM8550 PSCI `_LPI` hierarchy from `sm8550.dtsi` (`C1 WFI`, `C2 0x40000004`, `C3 0x41000044`, `DRIPS 0x4100C344`).
-- **Concrete power & thermal wins (targeting `< 1.0 W` idle and cool sustained operation):**
-  1. **Stop `OpenUiActivity` over-boosting (`open_cpu_gov.c` & `a740_wddm_bridge.c`):** Currently *any* DWM flip (blinking cursor, 24/30 fps video, subtle web animation) holds CPU clusters at `1.3 / 2.2 / 2.4 GHz` and GPU at `615 MHz` for 200 ms. Gate UI boost on **actual input activity (touch/HID) or sustained high-rate flips (`>= 45 fps`)**, and let low-rate video playback stay on normal load-based DCVS (`124–315 MHz`).
-  2. **Closed-loop `TSENS` thermal ceiling (`open_cpu_gov.c`):** Read SM8550 on-die `TSENS` sensors (`0x0C263000` / `0x0C265000`) every 500 ms and smoothly step down `MaxIdx` for Gold/Prime clusters above `65°C / 75°C` so background tasks (Windows Update, Chrome tabs) can never make the device arbitrarily hot.
-  3. **ACPI `_LPI` Cluster/System C3 Power Collapse:** Add ARM PSCI `_LPI` C1 (WFI), C2 (Core Retention), and C3 (Cluster/System Power Collapse) tables in UEFI/ACPI so idle power drops from `2.7 W` toward native ARM64 laptop levels (`< 1.0 W`).
-  4. **Electrical Cover-Panel Power-Off & Screen-Off Lifecycle:** Power down the cover panel rails/DSI link (not just black pixels) and wire the physical power button + display timeout to full DSI/panel sleep (`DCS 0x28` + `0x10`).
+- **Current state (`docs/POWER.md`):** **ALL THREE core thermal/power upgrades are LIVE-VERIFIED & DEFAULT ON BOOT:**
+  - `OpenCpuGov` v3.2 (`Start=auto`, `RUNNING`): TSENS0 SEA removed, gated `>= 2` tick UI boost, scales SM8550 EPSS clocks down to `307/499/595 MHz` at idle.
+  - `topazgpu_opt2_v2.sys` (default on boot): gated `>= 45 fps` 680 MHz flip-boost — verified live sitting cool at **`dcvs on idx 1 (125 MHz) busy 0%`** at idle (down from pinned `idx 9 / 680 MHz` in v1).
+  - `OpenPowerLpi.aml` (in `C:\Windows\System32\ACPITABL.DAT`, default on boot): 8/8 `Snapdragon (TM) 8 Gen 2 @ 3.19 GHz` CPUs + `CLUS` C3 + `SYSM` DRIPS (`0x4100C344`) enumerated `OK`; live PSCI C2 Core Power Collapse (`0x40000004`) verified at **21.3–24.5% `% C2 Time`** even with screen on, temps **33.4 / 36.9 °C** while charging.
+- **Remaining power wins:**
+  1. **Electrical Cover-Panel Power-Off & Screen-Off Lifecycle:** Verify opt-in MIPI DCS OLED sleep (`C:\topaz\panel.dcs_sleep`) and power down cover panel rails/DSI link.
 
 ---
 
 ## 6. Sleep / Modern Standby (S0ix + Power-Button Sleep/Wake)
 
-- **Current state:** Display auto-off turns off inner-panel backlight (`DCS 0x51 = 0`, saving ~0.36 W). Offline-verified artifacts ready for live testing:
-  - `drivers/gpu/topazgpu-opt2/kmd/disp.c` (compiled): opt-in (`C:\topaz\panel.dcs_sleep`) true MIPI DCS `0x28/0x10 -> 0x11/0x29` OLED panel sleep/wake in `BlPanel()`.
-  - `drivers/audio/OpenAudio/open_audio.cpp` (v1.0.0.14, compiled & signed): `IPowerNotify::PowerChangeNotify` powers down all 3 TFA9873 amps (`PWDN=1`, `0x00=0x4299`) on D3 sleep and restores (`0x4298`) on D0 wake.
-  - `drivers/power/OpenPowerLpi/OpenPowerLpi.asl` (`iasl`-verified): SM8550 `SYSM/CLUS/CPU0..7` `_LPI` DRIPS hierarchy (`0x4100C344`).
-- **Concrete path:**
-  1. **Power-Button Sleep/Wake (`OpenButtons` + `topazgpu-opt2`):** Wire physical power-button press to Windows `HID_USAGE_GENERIC_SYSCTL_SLEEP` / display-off, and verify clean second-press wake without losing DWM or touch.
-  2. **True OLED/DSI Sleep (`disp.c`):** On display-off (`DxgkDdiSetPowerState` -> `PowerDeviceD3`), send MIPI DCS `0x28` (Display Off) + `0x10` (Enter Sleep Mode), park the MDP autorefresh/vsync timer, and on `PowerDeviceD0` send `0x11` (Sleep Out) + `0x29` (Display On) + restore brightness.
-  3. **Subsystem Quiesce on Standby:** Pause `OpenAudio` stream / put TFA9873 amps into `PWDN=1` (`0x00=0x4299`), park `OpenCpuGov` & GPU DCVS timers, and put Goodix touch + WCN7850 Wi-Fi into low-power D3 / wake-armed state.
-  4. **Modern Standby (`S0ix` / DRIPS):** Enable ACPI `FADT.LOW_POWER_S0_IDLE_CAPABLE` + `_LPI` C3 cluster/system power collapse so Windows enters true DRIPS with minimal overnight battery drain.
+- **Current state:** `Standby (S0 Low Power Idle) Network Connected` is enabled with zero `powercfg /requests` blockers, `OpenPowerLpi.aml` DRIPS (`0x4100C344`) is loaded on boot, `OpenAudio.sys` v1.0.0.25 wires `IPowerNotify` TFA9873 `PWDN=1/0`, `HID\ONEPLUSOPENPOWERG293` power button is `OK`, and `topazgpu_opt2_v2.sys` ships opt-in (`C:\topaz\panel.dcs_sleep`) MIPI DCS `0x28/0x10 -> 0x11/0x29` OLED sleep/wake.
+- **Remaining path:**
+  1. Live-verify MIPI DCS `0x28/0x10 -> 0x11/0x29` display-off/on transition (`C:\topaz\panel.dcs_sleep`) + `OpenAudio` TFA9873 `PWDN=1/0` + power-button sleep/wake + S0ix/DRIPS residency.
 
