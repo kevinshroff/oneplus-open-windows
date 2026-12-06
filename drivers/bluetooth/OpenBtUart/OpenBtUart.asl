@@ -20,7 +20,7 @@ DefinitionBlock ("OpenBtUart.aml", "SSDT", 2, "OPN855", "OPNBT001", 0x00000001)
         Device (UR14)
         {
             Name (_HID, "QCOM0B14")
-            Name (_CID, "QCOM0699")
+            Name (_CID, "QCOM0C16")
             Name (_UID, 14)
             Name (_CCA, 0)
 
