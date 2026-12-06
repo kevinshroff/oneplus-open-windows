@@ -21,7 +21,7 @@
 #define IOCTL_CK_HYP_ASSIGN    0x0022E03Cu
 #define IOCTL_CK_AUDIO_SUBMIT  0x0022E040u
 
-#define AUD_PERIOD_BYTES       3840u  /* 10 ms @ 48000 Hz, 32-bit stereo (480 frames * 8 bytes) */
+#define AUD_PERIOD_BYTES       1920u  /* 5 ms @ 48000 Hz, 32-bit stereo (240 frames * 8 bytes = 5x 1ms deinterleaved blocks) */
 #define AUD_RING_SLOTS         8u     /* 8 * 4096 = 32 KB in lower half of FrpcBuf */
 #define AUD_SG1                0x4001u
 #define AUD_SG2                0x4002u
@@ -468,6 +468,7 @@ static void OpenAudioWorker(PVOID Context) {
     HANDLE hCk = NULL;
     CK_AUDIO_SUBMIT_REQ *subReq = (CK_AUDIO_SUBMIT_REQ*)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(CK_AUDIO_SUBMIT_REQ), 'duAO');
     ULONG slot = 0;
+    BOOLEAN hiResTimer = FALSE;
 
     while (!g_Eng.StopThread) {
         if (!hCk) {
@@ -506,13 +507,18 @@ static void OpenAudioWorker(PVOID Context) {
         }
 
         if (g_Eng.Running && subReq) {
+            if (!hiResTimer) {
+                ExSetTimerResolution(10000u, TRUE); /* 1.0 ms wakeups during playback to prevent 15.6 ms tick underruns */
+                hiResTimer = TRUE;
+            }
             ULONG ret = 0;
             CK_AUDIO_SUBMIT_RSP rsp;
             ULONG qreq[5] = { 0u, 0u, 0u, g_Eng.MapHandle, AUD_M_EP };
             RtlZeroMemory(&rsp, sizeof(rsp));
             if (NT_SUCCESS(CkIoctl(hCk, IOCTL_CK_AUDIO_SUBMIT, qreq, sizeof(qreq), &rsp, sizeof(rsp), &ret))) {
                 ULONG inFlight = rsp.InFlight;
-                for (int burst = 0; burst < 4 && inFlight < 4u && g_Eng.Running; burst++) {
+                /* 5 ms ADSP buffers with 3 in flight (15 ms < 20 ms RingVA): zero lapping + 10 ms underrun cushion */
+                for (int burst = 0; burst < 3 && inFlight < 3u && g_Eng.Running; burst++) {
                     KIRQL oldIrql;
                     BOOLEAN haveBuf = FALSE;
                     PKEVENT evToSignal = NULL;
@@ -521,30 +527,41 @@ static void OpenAudioWorker(PVOID Context) {
                     ULONG srcBytes = (bps == 16u) ? (AUD_PERIOD_BYTES / 2u) : AUD_PERIOD_BYTES;
                     if (g_Eng.RingVA && g_Eng.RingSize >= 8u) {
                         ULONG pos = g_Eng.PlayPos % g_Eng.RingSize;
+                        /* Apply Q13 Windows volume + 12 dB headroom (>> 15) so 3x TFA9873 speakers stay clean and comfortable */
                         LONG gain = g_Eng.GainQ13;
+                        LONG *dst32 = (LONG*)subReq->Pcm;
+                        /*
+                         * AudioReach WR_SH_MEM_EP consumes 1 ms (48-sample) deinterleaved blocks:
+                         *   5 blocks per 5 ms buffer, each block = [L0..L47, R0..R47] (96 int32s = 384 bytes).
+                         * Convert Windows interleaved stereo RingVA into 5x 48-sample deinterleaved blocks.
+                         */
                         if (bps == 32u) {
-                            ULONG rem = AUD_PERIOD_BYTES, dstOff = 0, cur = pos;
-                            while (rem > 0) {
-                                ULONG chunk = g_Eng.RingSize - cur;
-                                if (chunk > rem) chunk = rem;
-                                RtlCopyMemory(subReq->Pcm + dstOff, g_Eng.RingVA + cur, chunk);
-                                dstOff += chunk; rem -= chunk; cur = (cur + chunk) % g_Eng.RingSize;
-                            }
-                            if (gain < 0x2000) {
-                                LONG *p32 = (LONG*)subReq->Pcm;
-                                ULONG nSamp = AUD_PERIOD_BYTES / 4u;
-                                for (ULONG s = 0; s < nSamp; s++) {
-                                    p32[s] = (LONG)(((LONGLONG)p32[s] * (LONGLONG)gain) >> 13);
+                            for (ULONG blk = 0; blk < 5u; blk++) {
+                                LONG *dstL = dst32 + blk * 96u;
+                                LONG *dstR = dstL + 48u;
+                                for (ULONG i = 0; i < 48u; i++) {
+                                    ULONG fIdx = blk * 48u + i;
+                                    ULONG offL = (pos + fIdx * 8u) % g_Eng.RingSize;
+                                    ULONG offR = (offL + 4u) % g_Eng.RingSize;
+                                    LONG sL = *(LONG*)(g_Eng.RingVA + offL);
+                                    LONG sR = *(LONG*)(g_Eng.RingVA + offR);
+                                    dstL[i] = (LONG)(((LONGLONG)sL * (LONGLONG)gain) >> 15);
+                                    dstR[i] = (LONG)(((LONGLONG)sR * (LONGLONG)gain) >> 15);
                                 }
                             }
                         } else {
-                            /* Expand 16-bit signed stereo (1920 B = 960 samples) -> 32-bit signed stereo (3840 B) with Q13 volume */
-                            LONG *dst32 = (LONG*)subReq->Pcm;
-                            ULONG nSamp = srcBytes / 2u;
-                            for (ULONG s = 0; s < nSamp; s++) {
-                                ULONG off = (pos + s * 2u) % g_Eng.RingSize;
-                                SHORT v16 = *(SHORT*)(g_Eng.RingVA + off);
-                                dst32[s] = (LONG)(((LONGLONG)((LONG)v16 << 16) * (LONGLONG)gain) >> 13);
+                            for (ULONG blk = 0; blk < 5u; blk++) {
+                                LONG *dstL = dst32 + blk * 96u;
+                                LONG *dstR = dstL + 48u;
+                                for (ULONG i = 0; i < 48u; i++) {
+                                    ULONG fIdx = blk * 48u + i;
+                                    ULONG offL = (pos + fIdx * 4u) % g_Eng.RingSize;
+                                    ULONG offR = (offL + 2u) % g_Eng.RingSize;
+                                    SHORT vL = *(SHORT*)(g_Eng.RingVA + offL);
+                                    SHORT vR = *(SHORT*)(g_Eng.RingVA + offR);
+                                    dstL[i] = (LONG)(((LONGLONG)((LONG)vL << 16) * (LONGLONG)gain) >> 15);
+                                    dstR[i] = (LONG)(((LONGLONG)((LONG)vR << 16) * (LONGLONG)gain) >> 15);
+                                }
                             }
                         }
                         ULONG oldPos = pos;
@@ -579,8 +596,12 @@ static void OpenAudioWorker(PVOID Context) {
                     }
                 }
             }
-            SleepMs(2);
+            SleepMs(1);
         } else {
+            if (hiResTimer) {
+                ExSetTimerResolution(10000u, FALSE);
+                hiResTimer = FALSE;
+            }
             LARGE_INTEGER to;
             to.QuadPart = -500000LL; /* 50 ms */
             KeWaitForSingleObject(&g_Eng.WakeEvent, Executive, KernelMode, FALSE, &to);
@@ -588,6 +609,7 @@ static void OpenAudioWorker(PVOID Context) {
         }
     }
 
+    if (hiResTimer) ExSetTimerResolution(10000u, FALSE);
     if (subReq) ExFreePoolWithTag(subReq, 'duAO');
     if (hCk) ZwClose(hCk);
     PsTerminateSystemThread(STATUS_SUCCESS);
