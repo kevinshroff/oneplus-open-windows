@@ -47,6 +47,7 @@ typedef struct {
     uint32_t     FrpcBufSize;
     uint8_t     *SmmuPt;
     uint64_t     SmmuPtPhys;
+    uint32_t     SmmuSharedCbPlus1;
     volatile ULONG *Descriptor;
     volatile ULONG *Doorbell;
     volatile UCHAR *Tx;
@@ -936,19 +937,27 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
                         } else if(freeSlot == 0xFFFFFFFFu){
                             rsp->Status = 4u; /* No free SMR slot */
                         } else {
-                            /* Find inactive context bank per G735 policy (CbBase = +0x80000, stride 0x1000) */
+                            /* Find inactive context bank per G735 policy (CbBase = +0x80000, stride 0x1000).
+                               For Op==2 (shared Stage-1 FrpcBuf mapping), reuse SmmuSharedCb so AudioReach
+                               (0x1001/0x1061) and FastRPC sensors_pd (0x1003/0x1063) share one CB cleanly. */
                             uint32_t freeCb = 0xFFFFFFFFu;
-                            uint32_t maxSafeCb = (numCb < 14u) ? numCb : 14u; for(uint32_t cb=0; cb<maxSafeCb; cb++){
-                                if(usedCb[cb]) continue;
-                                volatile ULONG *cbar  = base + ((0x1000 + 4*cb)/4);
-                                volatile ULONG *cba2r = base + ((0x1800 + 4*cb)/4);
-                                volatile ULONG *cbr   = base + ((0x80000 + 0x1000*cb)/4);
-                                ULONG sctlr = READ_REGISTER_ULONG(cbr + (0x00/4));
-                                ULONG actlr = READ_REGISTER_ULONG(cbr + (0x04/4));
-                                ULONG fsr   = READ_REGISTER_ULONG(cbr + (0x58/4));
-                                if(!(sctlr & 0x61u) && actlr == 3u && !fsr && !READ_REGISTER_ULONG(cbar) && !READ_REGISTER_ULONG(cba2r)){
-                                    freeCb = cb;
-                                    break;
+                            int reuseSharedCb = 0;
+                            if(rc.Op == 2u && Owner && Owner->SmmuPt && Owner->SmmuSharedCbPlus1){
+                                freeCb = Owner->SmmuSharedCbPlus1 - 1u;
+                                reuseSharedCb = 1;
+                            } else {
+                                uint32_t maxSafeCb = (numCb < 14u) ? numCb : 14u; for(uint32_t cb=0; cb<maxSafeCb; cb++){
+                                    if(usedCb[cb]) continue;
+                                    volatile ULONG *cbar  = base + ((0x1000 + 4*cb)/4);
+                                    volatile ULONG *cba2r = base + ((0x1800 + 4*cb)/4);
+                                    volatile ULONG *cbr   = base + ((0x80000 + 0x1000*cb)/4);
+                                    ULONG sctlr = READ_REGISTER_ULONG(cbr + (0x00/4));
+                                    ULONG actlr = READ_REGISTER_ULONG(cbr + (0x04/4));
+                                    ULONG fsr   = READ_REGISTER_ULONG(cbr + (0x58/4));
+                                    if(!(sctlr & 0x61u) && actlr == 3u && !fsr && !READ_REGISTER_ULONG(cbar) && !READ_REGISTER_ULONG(cba2r)){
+                                        freeCb = cb;
+                                        break;
+                                    }
                                 }
                             }
                             if(freeCb == 0xFFFFFFFFu){
@@ -959,8 +968,10 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
                                 volatile ULONG *cbr   = base + ((0x80000 + 0x1000*freeCb)/4);
                                 volatile ULONG *smrp  = base + ((0x800 + 4*freeSlot)/4);
                                 volatile ULONG *s2crp = base + ((0xC00 + 4*freeSlot)/4);
-                                if(rc.Op == 2u && Owner && Owner->FrpcBuf){
-                                    /* Stage-1 39-bit 4KB page table mapping IOVA 0x10000000 (64KB) -> Owner->FrpcPhys */
+                                if(reuseSharedCb){
+                                    /* CB already programmed with Stage-1 SmmuPt (SCTLR=0xE1); just bind SMR/S2CR */
+                                } else if(rc.Op == 2u && Owner && Owner->FrpcBuf){
+                                    /* Stage-1 39-bit 4KB page table mapping IOVA 0x10000000 & 0x60000000 (64KB) -> Owner->FrpcPhys */
                                     if(!Owner->SmmuPt){
                                         PHYSICAL_ADDRESS lo, hi, bnd;
                                         lo.QuadPart = 0; hi.QuadPart = 0xFFFFFFFFLL; bnd.QuadPart = 0;
@@ -974,7 +985,9 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
                                             uint64_t *l2 = (uint64_t*)(Owner->SmmuPt + 4096);
                                             uint64_t *l3 = (uint64_t*)(Owner->SmmuPt + 8192);
                                             l1[0]   = l2p | 3ULL; /* VA 0x00000000..0x3FFFFFFF */
-                                            l2[128] = l3p | 3ULL; /* VA 0x10000000..0x101FFFFF */
+                                            l1[1]   = l2p | 3ULL; /* VA 0x40000000..0x7FFFFFFF */
+                                            l2[128] = l3p | 3ULL; /* VA 0x10000000..0x101FFFFF (AudioReach) */
+                                            l2[256] = l3p | 3ULL; /* VA 0x60000000..0x601FFFFF (FastRPC pool) */
                                             for(uint32_t pg = 0; pg < 16u; pg++){
                                                 /* AF=1(0x400), SH=IS(0x300), AP=01 RW any EL(0x40), AttrIndx=0(NC), Page=3 -> 0x743 */
                                                 l3[pg] = (Owner->FrpcPhys + (uint64_t)pg * 4096ULL) | 0x743ULL; /* v24: AP=01 (RW at any EL): SMMU DMA is unprivileged; 0x703 (EL1-only) permission-faulted the ADSP's first PCM read */
@@ -999,6 +1012,7 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
                                         WRITE_REGISTER_ULONG(cbr + (0x618/4), 0u);         /* TLBIALL */
                                         KeMemoryBarrier();
                                         WRITE_REGISTER_ULONG(cbr + (0x00/4), 0xE1u);       /* SCTLR: M=1 Stage-1 enabled! */
+                                        Owner->SmmuSharedCbPlus1 = freeCb + 1u;
                                     }
                                 } else {
                                     /* Exact G735 identity-bypass sequence (M=0, VA64, Stage-1/Stage-2 bypass) */
