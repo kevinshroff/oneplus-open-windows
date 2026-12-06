@@ -17,9 +17,9 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 ## 2. Microphone (Internal DMICs / WCD938x Capture)
 
-- **Current state:** `OpenAudio.sys` v1.0.0.27 (`ROOT\MEDIA\0000`, default on boot) provides **100% live-verified, audible, crackle-free** speaker playback (`WR_SH_MEM_EP -> GAIN(0x2000) -> TDM_SINK 0x0700100E`, PRM clock `0x202`, `inFlight=4` zero-underrun pipeline, Q13 software volume/mute, all 3x TFA9873 amps locked `10=0057 11=E043/E042 13=850F 14=0D49`). Stock DTS (`kalama-candidate-1-first.dts` + `xueying-22003-audio-kalama-overlay.dtsi`) confirms the OnePlus Open's physical mics are `AMIC1..5` on `wcd938x_codec` via `swr2: va_swr_master` (`0x06D30000`) -> `va_macro` (`0x06D44000`, live-verified safe after PRM `HWCORE 1,2` + `CLK 0x305..0x307, 0x30C`).
+- **Current state:** `OpenAudio.sys` v1.0.0.30 (`ROOT\MEDIA\0000`, default on boot) provides **100% live-verified, crystal-clear, distortion-free** speaker playback (`WR_SH_MEM_EP` 5 ms / 5×1 ms 48-sample deinterleaved blocks -> `GAIN(0x2000)` -> `TDM_SINK 0x0700100E`, PRM clock `0x202`, `inFlight < 3` zero-lapping WaveRT pacing with `ExSetTimerResolution(10000)` 1 ms wakeups, Q13 software volume/mute with 12 dB headroom, all 3x TFA9873 amps locked `10=0057 11=E043/E042 13=850F 14=0D49`, acoustically verified clean on MacBook Pro mic FFT with `1000 Hz` sidebands reduced 40–70× to noise floor). Stock `vendor_boot_a`/`dtbo_a` + live probes confirmed `wcd938x-tx-slave` (`0x000D01170223`) sits on `swr2: va_swr_master` (`0x06D30000`, live-verified SoundWire Master v2.0 `0x02000000`), `va_macro` (`0x06D44000`), `lpi_pinctrl` (`0x06E80000`, live-verified writable `gpio0..2`), and `wcd938x_reset` (`TLMM GPIO 108` @ `0x0F16C000`, live-verified pulsed LOW→HIGH).
 - **Remaining path:**
-  1. Bring up `swr2` SoundWire (`0x06D30000`) + `wcd938x_tx_slave` (`MIC BIAS` + `AMIC1..5`) so `CODEC_DMA_SOURCE` retires non-zero room audio PCM samples.
+  1. Complete `swr2` (`0x06D30000`) SoundWire bus clock start + `wcd938x-tx-slave` (`MIC BIAS` + `AMIC1..5`) enumeration so `CODEC_DMA_SOURCE` retires live room audio PCM samples.
   2. Extend `OpenAudio.sys` with a second WaveRT + Topology pair (`WaveMic` / `TopologyMic`, `KSNODETYPE_MICROPHONE_ARRAY`, `KSCATEGORY_CAPTURE`, 48 kHz 16-bit mono/stereo) streaming `DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2` into the WaveRT capture ring.
 
 ---
@@ -53,7 +53,5 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 ## 6. Sleep / Modern Standby (S0ix + Power-Button Sleep/Wake)
 
-- **Current state:** `Standby (S0 Low Power Idle) Network Connected` is enabled with zero `powercfg /requests` blockers, `OpenPowerLpi.aml` DRIPS (`0x4100C344`) is loaded on boot, `OpenAudio.sys` v1.0.0.27 wires `IPowerNotify` TFA9873 `PWDN=1/0`, `HID\ONEPLUSOPENPOWERG293` power button is `OK`, and `topazgpu_opt2_v3.sys` live-verified MIPI DCS OLED sleep-in (`0x28=1 0x10=1`, `70.3%` C2 idle). `powercfg /sleepstudy` live-verified a `717.5s` `Screen Off` Modern Standby session (`EnergyDrain=0`, `CsExitReason=0x1 Power Button`, `MonitorPowerOnTime=8ms`).
-- **Remaining path:**
-  1. Investigate `OpenTouchG98` touch responsiveness after lock/wake and validate full OLED DCS sleep-out (`0x11=1 0x29=1`) wake cycle.
+- **Current state (100% LIVE-VERIFIED & DEFAULT ON BOOT):** `Standby (S0 Low Power Idle) Network Connected` is enabled with zero `powercfg /requests` blockers, `OpenPowerLpi.aml` DRIPS (`0x4100C344`) is loaded on boot, `OpenAudio.sys` v1.0.0.30 wires `IPowerNotify` TFA9873 `PWDN=1/0`, `HID\ONEPLUSOPENPOWERG293` power button is `OK`, and `topazgpu_opt2_v3.sys` live-verified MIPI DCS OLED sleep-in (`0x28=1 0x10=1`, `70.3%` C2 idle). `powercfg /sleepstudy` live-verified a `717.5s` `Screen Off` Modern Standby session (`EnergyDrain=0`, `CsExitReason=0x1 Power Button`, `MonitorPowerOnTime=8ms`). Fixed `OpenG98.sys` touch-unresponsive-after-lock/wake bug in `G98HIDD0Entry` (restarting the touch poll thread on S0 `D3 -> D0` wakes where KMDF does not invoke `EvtDeviceSelfManagedIoRestart`) and cold-boot verified live 90 Hz touch polling (`State=2`, `Rec=0`, `HW=0`).
 
