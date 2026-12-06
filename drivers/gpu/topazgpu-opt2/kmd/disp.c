@@ -1908,7 +1908,7 @@ static BOOLEAN DsiDcsShort(UCHAR Cmd)
     g_BlVa[0] = Cmd;
     g_BlVa[1] = 0x00;
     g_BlVa[2] = 0x05;                           /* DCS short write, 0 params, VC 0 */
-    g_BlVa[3] = 0xC0;                           /* last, short */
+    g_BlVa[3] = 0x80;                           /* bit 7 = last, bit 6 = 0 (short packet!) */
     KeMemoryBarrier();
     ctrl = DsiRd(DSI_CTRL);
     trig = DsiRd(DSI_TRIG_CTRL);
