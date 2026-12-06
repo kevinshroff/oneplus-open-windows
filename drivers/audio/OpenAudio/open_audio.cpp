@@ -364,7 +364,7 @@ static BOOLEAN InitAudioHardware(HANDLE h) {
             TfaCmd(h, 3, a, 0x85, 0x0380);
             TfaCmd(h, 3, a, 0xD5, 0x004D);
             TfaCmd(h, 3, a, 0x01, 0x8004);
-            TfaCmd(h, 3, a, 0x00, 0x4298);
+            TfaCmd(h, 3, a, 0x00, 0x4288); /* AMPE=1, DCA=0 (direct battery Class-D: avoids uncalibrated boost 2x/4x/6x distortion) */
         }
         SleepMs(150);
     }
@@ -496,7 +496,7 @@ static void OpenAudioWorker(PVOID Context) {
 
         if (InterlockedExchange(&g_Eng.PowerDirty, 0) != 0) {
             ULONG addrs[3] = { 0x34u, 0x35u, 0x36u };
-            ULONG reg0 = g_Eng.PowerD3 ? 0x4299u : 0x4298u; /* bit 0 = PWDN */
+            ULONG reg0 = g_Eng.PowerD3 ? 0x4289u : 0x4288u; /* bit 0 = PWDN, DCA=0 */
             for (int idx = 0; idx < 3; idx++) {
                 TfaCmd(hCk, 3, addrs[idx], 0x00, reg0);
             }
@@ -545,8 +545,8 @@ static void OpenAudioWorker(PVOID Context) {
                                     ULONG offR = (offL + 4u) % g_Eng.RingSize;
                                     LONG sL = *(LONG*)(g_Eng.RingVA + offL);
                                     LONG sR = *(LONG*)(g_Eng.RingVA + offR);
-                                    dstL[i] = (LONG)(((LONGLONG)sL * (LONGLONG)gain) >> 15);
-                                    dstR[i] = (LONG)(((LONGLONG)sR * (LONGLONG)gain) >> 15);
+                                    dstL[i] = (LONG)(((LONGLONG)sL * (LONGLONG)gain) >> 14);
+                                    dstR[i] = (LONG)(((LONGLONG)sR * (LONGLONG)gain) >> 14);
                                 }
                             }
                         } else {
@@ -559,8 +559,8 @@ static void OpenAudioWorker(PVOID Context) {
                                     ULONG offR = (offL + 2u) % g_Eng.RingSize;
                                     SHORT vL = *(SHORT*)(g_Eng.RingVA + offL);
                                     SHORT vR = *(SHORT*)(g_Eng.RingVA + offR);
-                                    dstL[i] = (LONG)(((LONGLONG)((LONG)vL << 16) * (LONGLONG)gain) >> 15);
-                                    dstR[i] = (LONG)(((LONGLONG)((LONG)vR << 16) * (LONGLONG)gain) >> 15);
+                                    dstL[i] = (LONG)(((LONGLONG)((LONG)vL << 16) * (LONGLONG)gain) >> 14);
+                                    dstR[i] = (LONG)(((LONGLONG)((LONG)vR << 16) * (LONGLONG)gain) >> 14);
                                 }
                             }
                         }
