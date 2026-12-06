@@ -512,7 +512,7 @@ static void OpenAudioWorker(PVOID Context) {
             RtlZeroMemory(&rsp, sizeof(rsp));
             if (NT_SUCCESS(CkIoctl(hCk, IOCTL_CK_AUDIO_SUBMIT, qreq, sizeof(qreq), &rsp, sizeof(rsp), &ret))) {
                 ULONG inFlight = rsp.InFlight;
-                if (inFlight < 2u && g_Eng.Running) {
+                for (int burst = 0; burst < 4 && inFlight < 4u && g_Eng.Running; burst++) {
                     KIRQL oldIrql;
                     BOOLEAN haveBuf = FALSE;
                     PKEVENT evToSignal = NULL;
@@ -561,7 +561,7 @@ static void OpenAudioWorker(PVOID Context) {
                     KeReleaseSpinLock(&g_Eng.StreamLock, oldIrql);
 
                     if (!haveBuf) {
-                        /* nothing to submit */
+                        break;
                     } else {
                         subReq->Flags      = 0u;
                         subReq->SlotOffset = (slot & (AUD_RING_SLOTS - 1u)) * 4096u;
@@ -571,12 +571,15 @@ static void OpenAudioWorker(PVOID Context) {
                         RtlZeroMemory(&rsp, sizeof(rsp));
                         if (NT_SUCCESS(CkIoctl(hCk, IOCTL_CK_AUDIO_SUBMIT, subReq, sizeof(CK_AUDIO_SUBMIT_REQ), &rsp, sizeof(rsp), &ret)) && rsp.Status == 0) {
                             slot++;
+                            inFlight = rsp.InFlight;
                             if (evToSignal) KeSetEvent(evToSignal, 0, FALSE);
+                        } else {
+                            break;
                         }
                     }
                 }
             }
-            SleepMs(3);
+            SleepMs(2);
         } else {
             LARGE_INTEGER to;
             to.QuadPart = -500000LL; /* 50 ms */
