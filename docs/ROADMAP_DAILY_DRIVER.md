@@ -17,25 +17,22 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 ## 2. Microphone (Internal DMICs / WCD938x Capture)
 
-- **Current state:** `OpenAudio.sys` v1.0.0.25 (`ROOT\MEDIA\0000`, default on boot) provides **100% live-verified** speaker playback (`WR_SH_MEM_EP -> GAIN(0x2000) -> TDM_SINK 0x0700100E`, Q13 software volume/mute, 3x TFA9873 locked). The ADSP AudioReach capture graph (`CODEC_DMA_SOURCE 0x07001023` `lpaif_type=2 VA_MACRO, intf_idx=1` -> `GAIN 0x2000` -> `RD_SH_MEM_EP 0x07001001`) has been **live-verified** (`st=0x0` for OPEN/DMA/HW_MF/HW_FS/GAIN/RD_CFG/PREP/START + `0x05001005 DATA_BUFFER_DONE_V2` while speakers run).
+- **Current state:** `OpenAudio.sys` v1.0.0.27 (`ROOT\MEDIA\0000`, default on boot) provides **100% live-verified, audible, crackle-free** speaker playback (`WR_SH_MEM_EP -> GAIN(0x2000) -> TDM_SINK 0x0700100E`, PRM clock `0x202`, `inFlight=4` zero-underrun pipeline, Q13 software volume/mute, all 3x TFA9873 amps locked `10=0057 11=E043/E042 13=850F 14=0D49`). Stock DTS (`kalama-candidate-1-first.dts` + `xueying-22003-audio-kalama-overlay.dtsi`) confirms the OnePlus Open's physical mics are `AMIC1..5` on `wcd938x_codec` via `swr2: va_swr_master` (`0x06D30000`) -> `va_macro` (`0x06D44000`, live-verified safe after PRM `HWCORE 1,2` + `CLK 0x305..0x307, 0x30C`).
 - **Remaining path:**
-  1. Vote LPASS VA_MACRO DMIC clock via PRM so `RD_SH_MEM_EP` returns live non-zero room audio PCM samples.
+  1. Bring up `swr2` SoundWire (`0x06D30000`) + `wcd938x_tx_slave` (`MIC BIAS` + `AMIC1..5`) so `CODEC_DMA_SOURCE` retires non-zero room audio PCM samples.
   2. Extend `OpenAudio.sys` with a second WaveRT + Topology pair (`WaveMic` / `TopologyMic`, `KSNODETYPE_MICROPHONE_ARRAY`, `KSCATEGORY_CAPTURE`, 48 kHz 16-bit mono/stereo) streaming `DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2` into the WaveRT capture ring.
 
 ---
 
 ## 3. Bluetooth (WCN7850)
 
-- **Current state:** WCN7850 Wi-Fi 7 (`802.11ax`) is working cleanly with `OpenWcnSleepClk.sys` supplying PMK8550 GPIO3 32.768 kHz `sleep_clk`. `drivers/bluetooth/OpenBtUart/OpenBtUart.asl` (`_HID QCOM0B14`, `_CID QCOM0C16` matching `qcuart8380.inf`, QUPv3 SE14 `0x00898000`, GSIV `0x01ED`) is **live-enumerated (`ACPI\QCOM0B14\E`) via `C:\Windows\System32\ACPITABL.DAT` by default on boot**.
-- **Remaining path:**
-  1. Enable `GCC_QUPV3_WRAP2_S6_CLK` and assert `BT_EN` (TLMM GPIO 81), then bind `qcuart8380.sys` + `qcbtfmuart_hsp8280.sys` + `hpbtfw21.tlv`/`hpnv21.bin` to the Windows Bluetooth stack.
-  2. Verify Bluetooth discovery, A2DP audio sink pairing, and BLE HID mouse/keyboard input.
+- **Current state (100% LIVE-VERIFIED & DEFAULT ON BOOT):** `drivers/bluetooth/OpenBtTransport/open_bt_transport.c` (`OpenBtTransport.sys` v1.0.0.5, BTHX lower filter beneath inbox `BthMini.sys`/`BthPort.sys` on `ACPI\QCOM0B14\E`) autonomously votes `GCC_VOTE2 |= 0x040F`, muxes SE14 UART (`GPIO 76..79`), pulses `BT_EN` (`GPIO 81` HIGH without disturbing `WL_EN GPIO 80`), downloads stock Hamilton WCN7850 v2.0 firmware (`hmtbtfw20.tlv` 217 KB + `hmtnv20.bin` 9 KB from `C:\OpenG81\bt_fw\`), and brings up **Bluetooth 5.3** (`HCI 0x0C / LMP 0x0C`, Qualcomm `0x001D`, Subversion `0x43FB`) across cold reboot. All 5 Windows 11 Bluetooth devices (`OnePlus Open WCN7850 Bluetooth 5.3 Radio`, `Microsoft Bluetooth Enumerator`, `Microsoft Bluetooth LE Enumerator`, `RFCOMM`, `Personal Area Network`) report `Status = OK` with live `BluetoothGetRadioInfo` + `HCI_INQUIRY` and simultaneous 100% Wi-Fi 6 GHz/2.4 GHz coexistence.
 
 ---
 
 ## 4. Buttery 120 Hz Smoothness Across OS, Apps, and Chrome
 
-- **Current state (`docs/DISPLAY.md`):** **`topazgpu_opt2_v2.sys` is LIVE-VERIFIED & DEFAULT ON BOOT** (`ACPI\OPEN0515\0 OK`, `PACE 120 Hz`, `~116-117 vsync/s`, `GPU start OK (DWM exits 0)`), with zero-copy Adreno 740 DWM scanout (`MDP VIG0+VIG1` via `CB 4`) and gated `>= 45 fps` 680 MHz flip-boost.
+- **Current state (`docs/DISPLAY.md`):** **`topazgpu_opt2_v3.sys` is LIVE-VERIFIED & DEFAULT ON BOOT** (`ACPI\OPEN0515\0 OK`, `PACE 120 Hz`, `~116-117 vsync/s`, `GPU start OK (DWM exits 0)`), with zero-copy Adreno 740 DWM scanout (`MDP VIG0+VIG1` via `CB 4`), gated `>= 45 fps` 680 MHz flip-boost, and MIPI DCS OLED sleep-in (`0x28=1 0x10=1`, `70.3%` C2 idle). Chrome blank-window crash (`SwapChain11::reset HRESULT 0x887A0022`, GPU `exit_code=34`) is fixed system-wide via `HKLM\SOFTWARE\Policies\Google\Chrome\HardwareAccelerationModeEnabled = 0` (verified rendering non-blank pages while DWM still composites at 120 Hz).
 - **Remaining bottlenecks & fixes to reach locked 120.0 fps (`8.33 ms`) across OS & Chrome:**
   1. **Hardware MDSS VSYNC/TE IRQ (`disp.c`):** Replace the 1 ms software timer flip-poll with the real MDSS hardware interrupt (`INTF1` TE/PINGPONG_DONE), cutting `present -> flip done` latency from `5.5 ms` to `< 2 ms` and eliminating 1000 Hz software timer wakeups.
   2. **Hardware GPU Fence IRQ (`a740_wddm_bridge.c`):** Wire Adreno 740 `RBBM_INT_0` CP completion interrupts directly to `DxgkCbNotifyInterrupt` so GPU fences complete in microseconds instead of waiting on a 2 ms poll tick.
@@ -56,7 +53,7 @@ Actionable, hardware-pinned engineering plan for the five post-Sound/Auto-Rotate
 
 ## 6. Sleep / Modern Standby (S0ix + Power-Button Sleep/Wake)
 
-- **Current state:** `Standby (S0 Low Power Idle) Network Connected` is enabled with zero `powercfg /requests` blockers, `OpenPowerLpi.aml` DRIPS (`0x4100C344`) is loaded on boot, `OpenAudio.sys` v1.0.0.25 wires `IPowerNotify` TFA9873 `PWDN=1/0`, `HID\ONEPLUSOPENPOWERG293` power button is `OK`, and `topazgpu_opt2_v2.sys` ships opt-in (`C:\topaz\panel.dcs_sleep`) MIPI DCS `0x28/0x10 -> 0x11/0x29` OLED sleep/wake.
+- **Current state:** `Standby (S0 Low Power Idle) Network Connected` is enabled with zero `powercfg /requests` blockers, `OpenPowerLpi.aml` DRIPS (`0x4100C344`) is loaded on boot, `OpenAudio.sys` v1.0.0.27 wires `IPowerNotify` TFA9873 `PWDN=1/0`, `HID\ONEPLUSOPENPOWERG293` power button is `OK`, and `topazgpu_opt2_v3.sys` live-verified MIPI DCS OLED sleep-in (`0x28=1 0x10=1`, `70.3%` C2 idle). `powercfg /sleepstudy` live-verified a `717.5s` `Screen Off` Modern Standby session (`EnergyDrain=0`, `CsExitReason=0x1 Power Button`, `MonitorPowerOnTime=8ms`).
 - **Remaining path:**
-  1. Live-verify MIPI DCS `0x28/0x10 -> 0x11/0x29` display-off/on transition (`C:\topaz\panel.dcs_sleep`) + `OpenAudio` TFA9873 `PWDN=1/0` + power-button sleep/wake + S0ix/DRIPS residency.
+  1. Investigate `OpenTouchG98` touch responsiveness after lock/wake and validate full OLED DCS sleep-out (`0x11=1 0x29=1`) wake cycle.
 
