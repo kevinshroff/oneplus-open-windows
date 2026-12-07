@@ -545,8 +545,8 @@ static void OpenAudioWorker(PVOID Context) {
                                     ULONG offR = (offL + 4u) % g_Eng.RingSize;
                                     LONG sL = *(LONG*)(g_Eng.RingVA + offL);
                                     LONG sR = *(LONG*)(g_Eng.RingVA + offR);
-                                    dstL[i] = (LONG)(((LONGLONG)sL * (LONGLONG)gain) >> 14);
-                                    dstR[i] = (LONG)(((LONGLONG)sR * (LONGLONG)gain) >> 14);
+                                    dstL[i] = (LONG)(((LONGLONG)sL * (LONGLONG)gain) >> 15);
+                                    dstR[i] = (LONG)(((LONGLONG)sR * (LONGLONG)gain) >> 15);
                                 }
                             }
                         } else {
@@ -559,8 +559,8 @@ static void OpenAudioWorker(PVOID Context) {
                                     ULONG offR = (offL + 2u) % g_Eng.RingSize;
                                     SHORT vL = *(SHORT*)(g_Eng.RingVA + offL);
                                     SHORT vR = *(SHORT*)(g_Eng.RingVA + offR);
-                                    dstL[i] = (LONG)(((LONGLONG)((LONG)vL << 16) * (LONGLONG)gain) >> 14);
-                                    dstR[i] = (LONG)(((LONGLONG)((LONG)vR << 16) * (LONGLONG)gain) >> 14);
+                                    dstL[i] = (LONG)(((LONGLONG)((LONG)vL << 16) * (LONGLONG)gain) >> 15);
+                                    dstR[i] = (LONG)(((LONGLONG)((LONG)vR << 16) * (LONGLONG)gain) >> 15);
                                 }
                             }
                         }
