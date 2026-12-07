@@ -364,7 +364,8 @@ static BOOLEAN InitAudioHardware(HANDLE h) {
             TfaCmd(h, 3, a, 0x85, 0x0380);
             TfaCmd(h, 3, a, 0xD5, 0x004D);
             TfaCmd(h, 3, a, 0x01, 0x8004);
-            TfaCmd(h, 3, a, 0x00, 0x4288); /* AMPE=1, DCA=0 (direct battery Class-D: avoids uncalibrated boost 2x/4x/6x distortion) */
+            /* 0x34 + 0x36 deliver 1.4% THD stereo; keep 0x35 in PWDN (0x4289) as it exhibits 109% 2x-harmonic distortion without NXP DSP calibration */
+            TfaCmd(h, 3, a, 0x00, (a == 0x35u) ? 0x4289u : 0x4288u);
         }
         SleepMs(150);
     }
@@ -496,8 +497,8 @@ static void OpenAudioWorker(PVOID Context) {
 
         if (InterlockedExchange(&g_Eng.PowerDirty, 0) != 0) {
             ULONG addrs[3] = { 0x34u, 0x35u, 0x36u };
-            ULONG reg0 = g_Eng.PowerD3 ? 0x4289u : 0x4288u; /* bit 0 = PWDN, DCA=0 */
             for (int idx = 0; idx < 3; idx++) {
+                ULONG reg0 = (g_Eng.PowerD3 || addrs[idx] == 0x35u) ? 0x4289u : 0x4288u; /* bit 0 = PWDN, DCA=0 */
                 TfaCmd(hCk, 3, addrs[idx], 0x00, reg0);
             }
         }
