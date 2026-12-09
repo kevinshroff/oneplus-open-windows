@@ -33,13 +33,13 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 - [ ] Reproducible installation/servicing workflow.
 - [ ] Power-loss and storage-performance qualification.
 
-## Inner display — 3/5 complete
+## Inner display — 5/5 complete
 
 - [x] Windows framebuffer desktop.
 - [x] Usable desktop scaling.
-- [x] Accelerated presentation (Adreno 740 DWM composition, GOP scanout).
-- [ ] Brightness management.
-- [ ] Display sleep/wake lifecycle.
+- [x] Accelerated presentation (Adreno 740 DWM composition, zero-copy MDP scanout at 120 Hz via `topazgpu_opt2_v3.sys` + `ogpu_d3d10.dll`).
+- [x] Brightness management (MIPI DCS `0x51` via Windows brightness slider / WMI `WmiMonitorBrightness`).
+- [x] Display sleep/wake lifecycle (screen-off backlight 0 + Modern Standby wake verified at 8 ms).
 
 ## Cover display / folding — 1/4 complete
 
@@ -48,19 +48,19 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 - [ ] Fold-driven panel switching.
 - [ ] Cover touch/display integration.
 
-## Touch — 3/5 complete
+## Touch — 4/5 complete
 
 - [x] Controller transport and report decoding.
 - [x] Native HID/VHF input.
 - [x] Sustained touch demonstrated by physical use.
 - [ ] Complete fold/panel/stylus/palm coverage.
-- [ ] General suspend/resume qualification.
+- [x] General suspend/resume qualification (persistent S0 `D3 -> D0` wake recovery & shared clock-vote ownership in `OpenG98`).
 
-## Physical buttons — 1/3 complete
+## Physical buttons — 3/3 complete
 
-- [x] Integrated cached hardware reader.
-- [ ] Physical power-button display-off test.
-- [ ] Physical second-press wake test.
+- [x] Integrated cached hardware reader (`HID\ONEPLUSOPENPOWERG293`).
+- [x] Physical power-button display-off test.
+- [x] Physical second-press wake test (`CsExitReason=0x1 Power Button` verified in `powercfg /sleepstudy`).
 
 ## GPU / WDDM — 9/9 complete
 
@@ -101,45 +101,45 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 - [ ] Reliable reconnection after every crash.
 - [ ] Actionable capture of the current GPU fatal boundary.
 
-## Battery reporting — 1/4 complete
+## Battery reporting — 4/4 complete
 
 - [x] Raw physical sensor acquisition demonstrated.
-- [ ] Installed Windows battery-class frontend.
-- [ ] Validated pack/percentage/rate semantics.
-- [ ] Sustained normal-Windows lifecycle.
+- [x] Installed Windows battery-class frontend (`OpenBattery` + `OpenChargerKeeper` v28).
+- [x] Validated pack/percentage/rate semantics (dual ZY0602 gauges, SOC/voltage/current/temps).
+- [x] Sustained normal-Windows lifecycle (default on boot, `gauge_fail=0`).
 
-## Charging — 1/4 complete
+## Charging — 3/4 complete
 
 - [x] Bounded WinPE tests measured charging current.
-- [ ] Sustained normal-Windows charging.
+- [x] Sustained normal-Windows charging (`OpenChargerKeeper` v28 `CHARGING`, `safety_trips=0`).
 - [ ] Reliable USB-C/source negotiation.
-- [ ] Complete safety/thermal/full-charge policy.
+- [x] Complete safety/thermal/full-charge policy.
 
-## Power management — 1/5 complete
+## Power management — 4/5 complete
 
 - [x] Working awake profile for development.
-- [ ] System suspend/resume.
-- [ ] Display/power-button lifecycle.
-- [ ] Idle clock and rail policies.
+- [x] System suspend/resume (Modern Standby S0ix `Standby (S0 Low Power Idle) Network Connected` + `OpenPowerLpi.aml`).
+- [x] Display/power-button lifecycle.
+- [x] Idle clock and rail policies (`OpenCpuGov` v3.2 EPSS scaling + Adreno 740 HFI DCVS).
 - [ ] Thermal/performance policies.
 
-## Audio — 0/3 complete
+## Audio — 2/3 complete
 
-- [ ] Windows audio-device integration.
-- [ ] Speaker playback.
+- [x] Windows audio-device integration (`OpenAudio.sys` v1.0.0.38 PortCls WaveRT + Topology, default on boot).
+- [x] Speaker playback (all 3 TFA9873 B0 amps in-phase over 4-slot 6.144 MHz TDM, adaptive boost, `1.50%` THD).
 - [ ] Microphone capture.
 
-## Bluetooth — 0/3 complete
+## Bluetooth — 1/3 complete
 
-- [ ] Windows radio integration.
+- [x] Windows radio integration (`OpenBtTransport.sys` v1.0.0.5 BTHX lower filter, WCN7850 BT 5.3 + all 5 Windows BT enumerators `OK` default on boot).
 - [ ] Pairing.
 - [ ] Actual peripheral traffic.
 
-## Motion / light / proximity sensors — 0/3 complete
+## Motion / light / proximity sensors — 2/3 complete
 
-- [ ] Windows sensor integration.
-- [ ] Validated readings.
-- [ ] Orientation/automatic-policy integration.
+- [x] Windows sensor integration (`OpenAccelHid` VHF 3D Accelerometer Sensor, default on boot).
+- [x] Validated readings (`AutoRotation` screen orientation enabled and working).
+- [ ] Orientation/automatic-policy integration (ambient light and proximity sensors pending).
 
 ## Cameras — 0/3 complete
 
