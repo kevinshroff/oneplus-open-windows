@@ -23,11 +23,13 @@ static int Write(const G98_SPI_IO*io,G98_SPI_RESULT*r,uint32_t at,uint32_t v)
  if(r->Writes>=14||!(pad&&(v==1||v==0x85)))return 0;
  r->Writes++;if(!Event(r,2,at,v))return 0;return io->Write(io->Context,at,v);
 }
-static int VoteWrite(const G98_SPI_IO*io,G98_SPI_RESULT*r,uint32_t before,uint32_t expected,uint32_t value)
+static int VoteWrite(const G98_SPI_IO*io,G98_SPI_RESULT*r,uint32_t bit,int set)
 {
- uint32_t current;
- if(r->Writes>=14||!G98SpiVoteTransition(before,expected,value)||
-    !Read(io,r,0x152008,&current)||current!=expected)return 0;
+ uint32_t current,value;
+ if(r->Writes>=14||!Read(io,r,0x152008,&current))return 0;
+ value=set?(current|bit):(current&~bit);
+ if(value==current)return 1;
+ if(!G98SpiVoteTransition(current,value))return 0;
  r->Writes++;if(!Event(r,2,0x152008,value))return 0;
  return io->Write(io->Context,0x152008,value);
 }
@@ -42,11 +44,20 @@ static int ReadPins(const G98_SPI_IO*io,G98_SPI_RESULT*r,uint32_t*out,int baseli
 }
 static int ReadClock(const G98_SPI_IO*io,G98_SPI_RESULT*r,uint32_t*out,int baseline)
 {
- unsigned i;for(i=0;i<6;i++){if(!Read(io,r,Clock[i],&out[i]))return 0;if(baseline&&(i?out[i]!=ClockBaseline[i]:!G98SpiVoteBaseline(out[i])))return 0;}return 1;
+ unsigned i;
+ for(i=0;i<6;i++){
+  if(!Read(io,r,Clock[i],&out[i]))return 0;
+  if(baseline){
+   if(i==0){if(!G98SpiVoteBaseline(out[0]))return 0;}
+   else if(i==4||i==5){if((out[i]&~0x80000000u)!=(ClockBaseline[i]&~0x80000000u))return 0;}
+   else if(out[i]!=ClockBaseline[i])return 0;
+  }
+ }
+ return 1;
 }
-static int Restore(const G98_SPI_IO*io,G98_SPI_RESULT*r,uint32_t before,uint32_t expected)
+static int Restore(const G98_SPI_IO*io,G98_SPI_RESULT*r,uint32_t before)
 {
- int p,i;uint32_t now,v;int pins_ok=1;
+ int p,i;uint32_t now;int pins_ok=1;
  r->Stage=90;
  for(p=3;p>=0;p--)if(r->DirtyPins&(1u<<p)){
   uint32_t at=0xf12c000+(uint32_t)p*0x1000;
@@ -65,17 +76,20 @@ static int Restore(const G98_SPI_IO*io,G98_SPI_RESULT*r,uint32_t before,uint32_t
  r->Stage=91;
  if(r->VoteDirty){
   if(!Read(io,r,0x152008,&now)){r->RestoreError=2;return 0;}
-  if(now!=expected||(now&~G98_SPI_VOTE_MASK)!=before){r->RestoreError=3;return 0;}
   for(i=2;i>=0;i--){
-   v=now&~Stages[i];
-   if(v!=now){
-    int written=VoteWrite(io,r,before,now,v);
-    if(!Read(io,r,0x152008,&now)||now!=v){r->RestoreError=4;return 0;}
+   /* Always release exclusive SE4 bit (i==2). Only release shared WRAP1 AHB
+    * bits (i==0,1) when we set them AND no peer WRAP1 SE (e.g. OpenAudio SE6)
+    * is active. */
+   if(i<2&&((before&Stages[i])||(now&G98_SPI_VOTE_WRAP1_PEERS)))continue;
+   if(now&Stages[i]){
+    int written=VoteWrite(io,r,Stages[i],0);
+    if(!Read(io,r,0x152008,&now)||(now&Stages[i])){r->RestoreError=4;return 0;}
     if(!written&&r->Code==0)r->Code=11;
    }
   }
+  io->WaitMicrosecond(io->Context);
  }
- if(!ReadClock(io,r,r->AfterClock,1)||r->AfterClock[0]!=before){r->RestoreError=5;return 0;}
+ if(!ReadClock(io,r,r->AfterClock,1)){r->RestoreError=5;return 0;}
  r->Restored=1;return 1;
 }
 void G98PrepareSpi(const G98_SPI_IO*io,G98_SPI_RESULT*r)
@@ -85,13 +99,13 @@ void G98PrepareSpi(const G98_SPI_IO*io,G98_SPI_RESULT*r)
  if(!ReadClock(io,r,r->BeforeClock,1)||!ReadPins(io,r,r->BeforePins,1)){r->Code=1;return;}
  before=now=r->BeforeClock[0];r->Stage=2;
  for(i=0;i<3;i++){
-  uint32_t next=now|Stages[i];
-  /* The callback may fail after a write: readback decides expected state, never replay. */
+  if(now&Stages[i])continue;
+  /* The callback may fail after a write: readback decides outcome, never replay. */
   dirty=1;r->VoteDirty=1;
-  int written=VoteWrite(io,r,before,now,next);
+  int written=VoteWrite(io,r,Stages[i],1);
   if(!Read(io,r,0x152008,&clock)){r->Code=2;goto done;}
-  if(clock==next)now=next;
-  if(!written||clock!=next){r->Code=2;goto done;}
+  now=clock;
+  if(!written||!(clock&Stages[i])){r->Code=2;goto done;}
  }
  r->VoteEnabled=now;r->Stage=3;
  for(i=0;i<8;i++){if(!Read(io,r,0x1184e4,&clock)){r->Code=3;goto done;}if(!(clock&0x80000000))break;if(i+1<8)io->WaitMicrosecond(io->Context);}
@@ -120,6 +134,6 @@ void G98PrepareSpi(const G98_SPI_IO*io,G98_SPI_RESULT*r)
   }
  }
  done:
- if(dirty)Restore(io,r,before,now);
+ if(dirty)Restore(io,r,before);
  if(r->Restored&&r->Code==0)r->Stage=0;
 }

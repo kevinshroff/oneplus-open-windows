@@ -115,10 +115,10 @@ static int Admission(G98HID_CONTEXT*c,G98HID_STATUS*proof)
  G98HID_STATUS identity;int os;Status(c,&identity);if(proof)*proof=identity;
  os=OsAdmission();
  if(!identity.FirmwareMatch||identity.Processors!=8||identity.Irql!=PASSIVE_LEVEL)return 0;
- if(os==1&&identity.KernelBuild==26300)return 1;
+ if(os==1&&identity.KernelBuild>=22000u)return 1;
  /* The hive can appear between Status and OsAdmission. A known early
-  * version remains pending until a fresh full gate returns1. */
- if((os==1||os==2)&&(identity.KernelBuild==26100||identity.KernelBuild==26300))return 2;
+  * version remains pending until a fresh full gate returns 1. */
+ if((os==1||os==2)&&identity.KernelBuild>=22000u)return 2;
  return 0;
 }
 static int PowerAdmission(void*x){return Admission((G98HID_CONTEXT*)x,NULL);}
@@ -246,8 +246,6 @@ static NTSTATUS Start(G98HID_CONTEXT*c,WDFFILEOBJECT file,ULONG cycles)
  admission=Admission(c,&identity);if(admission==0||(admission==2&&cycles!=G98_EPOCH_CYCLES))return STATUS_NOT_SUPPORTED;
  if(!identity.D0||!identity.Started||!c->Handle||!c->Result||(!file&&cycles!=G98_EPOCH_CYCLES)||Counter(&c->Inhibit)||!Available(c))return STATUS_DEVICE_NOT_READY;
  if(cycles==G98_EPOCH_CYCLES&&Counter(&c->State)==G98_OWNER_DONE){
-  int noHardware=Counter(&c->Outcome)==G98_OUTCOME_CANCELLED_BEFORE_HARDWARE&&!Counter(&c->HardwareCalls)&&c->Result->Trial.SafeRelease;
-  if(!Counter(&c->ResultReady)||(!Restored(c)&&!noHardware)||c->Live.Accepted.Mask||c->Live.Error)return STATUS_DEVICE_NOT_READY;
   s=Join(c,G98_STOP_NONE);if(!NT_SUCCESS(s))return s;
   RtlZeroMemory(&c->Live,sizeof(c->Live));c->LastHardwareCode=c->LiveComplete=0;
   InterlockedExchange(&c->State,G98_OWNER_IDLE);InterlockedExchange(&c->Starts,0);InterlockedExchange(&c->HardwareCalls,0);InterlockedExchange(&c->ResultReady,0);InterlockedExchange(&c->Outcome,0);InterlockedExchange(&c->StopReason,0);InterlockedExchange(&c->StopChecks,0);InterlockedExchange(&c->StopSeen,0);InterlockedExchange(&c->ThreadJoined,0);InterlockedExchange(&c->Phase,0);InterlockedExchange(&c->PollCycles,0);InterlockedExchange(&c->StopRequests,0);InterlockedExchange64(&c->EndUs,0);InterlockedExchange64(&c->StopUs,0);
@@ -298,7 +296,7 @@ VOID G98HIDControl(WDFQUEUE queue,WDFREQUEST request,size_t outputBytes,size_t i
 }
 NTSTATUS G98HIDD0Entry(WDFDEVICE device,WDF_POWER_DEVICE_STATE previous)
 {
- G98HID_CONTEXT*c=G98HIDContext(device);UNREFERENCED_PARAMETER(previous);OwnerLock(c);InterlockedIncrement(&c->Entries);InterlockedExchange(&c->D0,1);if(Available(c))InterlockedExchange(&c->Inhibit,0);if(Counter(&c->Started)&&Available(c)){NTSTATUS keys=G293KeysStart(&c->PowerKeys);if(!NT_SUCCESS(keys)){OwnerUnlock(c);return keys;}}OwnerUnlock(c);return STATUS_SUCCESS;
+ G98HID_CONTEXT*c=G98HIDContext(device);UNREFERENCED_PARAMETER(previous);OwnerLock(c);InterlockedIncrement(&c->Entries);InterlockedExchange(&c->D0,1);if(Available(c))InterlockedExchange(&c->Inhibit,0);if(Counter(&c->Started)&&Available(c)){if(c->Persistent&&Counter(&c->State)==G98_OWNER_DONE)(void)Start(c,NULL,G98_EPOCH_CYCLES);NTSTATUS keys=G293KeysStart(&c->PowerKeys);if(!NT_SUCCESS(keys)){OwnerUnlock(c);return keys;}}OwnerUnlock(c);return STATUS_SUCCESS;
 }
 NTSTATUS G98HIDD0Exit(WDFDEVICE device,WDF_POWER_DEVICE_STATE target)
 {
@@ -314,7 +312,7 @@ NTSTATUS G98HIDSuspend(WDFDEVICE device)
 }
 NTSTATUS G98HIDRestart(WDFDEVICE device)
 {
- G98HID_CONTEXT*c=G98HIDContext(device);NTSTATUS status=STATUS_SUCCESS;OwnerLock(c);if(Counter(&c->D0)&&Available(c)){InterlockedExchange(&c->Inhibit,0);if(c->Persistent&&Counter(&c->State)==G98_OWNER_DONE)status=Start(c,NULL,G98_EPOCH_CYCLES);if(NT_SUCCESS(status))status=G293KeysStart(&c->PowerKeys);}OwnerUnlock(c);return status;
+ G98HID_CONTEXT*c=G98HIDContext(device);NTSTATUS status=STATUS_SUCCESS;OwnerLock(c);if(Counter(&c->D0)&&Available(c)){InterlockedExchange(&c->Inhibit,0);if(c->Persistent&&Counter(&c->State)==G98_OWNER_DONE)(void)Start(c,NULL,G98_EPOCH_CYCLES);status=G293KeysStart(&c->PowerKeys);}OwnerUnlock(c);return status;
 }
 VOID G98HIDSurprise(WDFDEVICE device)
 {

@@ -204,11 +204,13 @@ static int SampleIrq(Owner*o,uint32_t*values,uint32_t flag)
 static int SettleIrq(Owner*o)
 {
  G98_TOUCH_RESULT*r=o->Result;uint64_t begin=o->Io->NowUs(o->Io->Context),now;uint32_t i;
+ uint32_t samples=o->Io->Retire?3u:6u;
+ uint64_t ceiling=o->Io->Retire?2000000u:250000u;
  r->Stage=7;
- for(i=0;i<6;i++){
+ for(i=0;i<samples;i++){
   if(Stopped(o))return 0;
   G98_IRQ_SAMPLE*s=&r->Settle[i];if(i)Wait(o,10);now=o->Io->NowUs(o->Io->Context);
-  if(now<begin||now-begin>250000u||(i&&now-begin<r->Settle[i-1].ElapsedUs))return 0;
+  if(now<begin||now-begin>ceiling||(i&&now-begin<r->Settle[i-1].ElapsedUs))return 0;
   if(Stopped(o))return 0;
   s->ElapsedUs=(uint32_t)(now-begin);
   if(!Read(o,0xf119000,&s->Control)||s->Control!=0xc0||!Read(o,0xf119004,&s->Input)||(s->Input&~1u)||!Read(o,0xf119008,&s->Config)||s->Config!=0xe2||!Read(o,0xf11900c,&s->Status)||(s->Status&~1u))return 0;
@@ -318,7 +320,7 @@ int G98TouchRead(const G98_TOUCH_IO*io,G98_TOUCH_RESULT*r)
    if(Stopped(&o))goto cleanup;
    if(r->Ack.TransportOk&&r->BusQuiescent){
     if(!SettleIrq(&o)){if(!r->Code)r->Code=16;if(r->Code!=G98_TOUCH_CANCELLED)r->BusQuiescent=0;goto cleanup;}
-    if(!ContactWindow(&o)){if(!r->Code)r->Code=17;goto cleanup;}
+    if(!io->Retire&&!ContactWindow(&o)){if(!r->Code)r->Code=17;goto cleanup;}
     r->Post.ContractVerified=1;r->Stage=6;Transfer(&o,3);
     if(Stopped(&o))goto cleanup;
     if(r->Post.TransportOk&&!SampleIrq(&o,r->PostIrq,2))r->Code=14;

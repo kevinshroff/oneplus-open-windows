@@ -315,13 +315,15 @@ fail:
     return 0;
 }
 
+static uint64_t g_LastAudioSubmitUs = 0ULL;
+
 static void Pump(void){
     CK_GL_IO io = { GlReadDesc, GlReadRx, GlWriteTx, GlPublish, GlBarrier, GlKick, Owner };
     uint64_t now = NowUs();
     if(!Owner->Running || Owner->Stopped) return;
 
     uint32_t prev_active = Owner->Glink.OpActive;
-    for(ULONG n=0;n<16;n++){
+    for(ULONG n=0;n<32;n++){
         int r = CkGlPoll(&Owner->Glink, &io, NowUs());
         if(r == CK_GL_POLL_CLOSED || r == CK_GL_POLL_FAULT){
             Owner->Running = 0; Owner->Stopped = 1;
@@ -339,7 +341,9 @@ static void Pump(void){
             if(ok){
                 t.UsbOnline = Owner->Glink.LastBattery.UsbOnline;
                 t.UsbType   = Owner->Glink.LastBattery.UsbType;
-                if(!ReadPhysicalGauges(Owner, &t)){
+                int audBusy = (Owner->Glink.Aud.BufSubCount != Owner->Glink.Aud.BufDoneCount) ||
+                              (g_LastAudioSubmitUs != 0ULL && now >= g_LastAudioSubmitUs && (now - g_LastAudioSubmitUs) < 500000ULL);
+                if(audBusy || !ReadPhysicalGauges(Owner, &t)){
                     ReadAdspFallback(Owner, &t);
                 }
             }
@@ -619,6 +623,7 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
                         *(uint32_t*)(wr + 28) = 1u;
                         *(uint32_t*)(wr + 32) = mapH;
                         *(uint32_t*)(wr + 36) = byteLen;
+                        g_LastAudioSubmitUs = NowUs();
                         if(CkAudEnqueueTx(&Owner->Glink.Aud, wr, 68u)){
                             Owner->Glink.Aud.BufSubCount++;
                         } else {
@@ -729,9 +734,13 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
                     volatile ULONG *g56    = (volatile ULONG*)pG56;
                     volatile ULONG *g173   = (volatile ULONG*)pG173;
                     if(rcopy.Op >= 1u){
-                        /* Vote WRAP1 core(19), m_ahb(20), s_ahb(21), s6(28) ON */
+                        /* Vote WRAP1 core(19), m_ahb(20), s_ahb(21), s6(28) ON.
+                         * Skip write when already voted so runtime audio D0/D3 never collides with OpenG98 SE4(26). */
                         ULONG v = READ_REGISTER_ULONG(vote);
-                        WRITE_REGISTER_ULONG(vote, v | (1u<<19) | (1u<<20) | (1u<<21) | (1u<<28));
+                        ULONG want = (1u<<19) | (1u<<20) | (1u<<21) | (1u<<28);
+                        if((v & want) != want){
+                            WRITE_REGISTER_ULONG(vote, v | want);
+                        }
                         for(int t=0; t<200; t++){
                             if(!((READ_REGISTER_ULONG(cbS6) | READ_REGISTER_ULONG(cbMAhb) |
                                   READ_REGISTER_ULONG(cbCore)) & 0x80000000u))

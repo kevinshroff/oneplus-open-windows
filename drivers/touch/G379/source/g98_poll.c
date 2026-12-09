@@ -6,7 +6,9 @@ static int Stopped(const G98_POLL_IO*io,G98_POLL_RESULT*r)
 }
 static int Clock(const G98_POLL_IO*io,G98_POLL_RESULT*r,uint64_t begin,uint64_t*previous)
 {
- uint64_t now=io->NowUs(io->Context);if(now<begin||now<*previous||now-begin>(r->Limit>3000u?G98_PLAY_DEADLINE_US:G98_POLL_DEADLINE_US)){r->Code=G98_POLL_CLOCK;return 0;}*previous=now;r->ElapsedUs=(uint32_t)(now-begin);return 1;
+ uint64_t now=io->NowUs(io->Context);
+ if(now<begin||now<*previous||(r->Limit!=G98_EPOCH_CYCLES&&now-begin>(r->Limit>3000u?G98_PLAY_DEADLINE_US:G98_POLL_DEADLINE_US))){r->Code=G98_POLL_CLOCK;return 0;}
+ *previous=now;r->ElapsedUs=(uint32_t)(now-begin);return 1;
 }
 static int Irq(const G98_POLL_IO*io,G98_POLL_RESULT*r,G98_POLL_RECORD*f,uint32_t index)
 {
@@ -70,7 +72,7 @@ int G98Poll(const G98_POLL_IO*io,G98_POLL_RESULT*r)
    continue;
   }
   if(f->Frame.Kind==G98_FRAME_CONTACTS){
-   if(!io->Stage(io->Context,f->Bytes,f->ReadBytes,begin+r->ElapsedUs)){r->Code=G98_POLL_STAGE;break;}
+   if(!io->Stage(io->Context,f->Bytes,f->ReadBytes,previous)){r->Code=G98_POLL_STAGE;break;}
    if(!Clock(io,r,begin,&previous))break;
   }
   f->ClearAttempted=1;r->ClearAttempts++;

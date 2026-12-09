@@ -229,11 +229,13 @@ static int G98PowerWrite(void*context,uint32_t at,uint32_t value)
   }else if(!G98RscWriteAllowed(at,value))return 0;
  }
  else if(at==0x152008){
-  uint32_t current;
-  if(!ctx->SpiVoteArmed||!G98SpiVoteTransition(ctx->SpiVoteBefore,ctx->SpiVoteExpected,value)||
-     !G98PowerRead(ctx,at,&current)||current!=ctx->SpiVoteExpected)return 0;
-  /* Private expected advances only for this exact validated MMIO write. */
-  WRITE_REGISTER_ULONG(reg,value);ctx->SpiVoteExpected=value;return 1;
+  uint32_t current,safe;
+  if(!ctx->SpiVoteArmed||!G98PowerRead(ctx,at,&current))return 0;
+  /* Preserve live foreign votes (e.g. OpenAudio/OpenChargerKeeper WRAP1/SE6)
+   * while validating that exactly one bit in G98_SPI_VOTE_MASK transitions. */
+  safe=(current&~G98_SPI_VOTE_MASK)|(value&G98_SPI_VOTE_MASK);
+  if(!G98SpiVoteTransition(current,safe))return 0;
+  WRITE_REGISTER_ULONG(reg,safe);ctx->SpiVoteExpected=safe;return 1;
  }
  else if(at>=0xf12c000&&at<=0xf12f000){if(value!=1&&value!=0x85)return 0;}
  else if(at==0xf10a000){if(value!=1&&value!=0x81&&value!=0x281)return 0;}
@@ -428,20 +430,96 @@ static int G334AdmitFailure(G98_TRIAL*out,uint32_t reason,const G98_PMIC*observe
  if(observed){p->PmicCount=1;p->PmicKinds[0]=334;p->Pmic[0]=observed->Observer;p->GuardBefore[5]=observed->FixedRegistersUnchanged;p->GuardBefore[6]=observed->Attempt;}
  return 0;
 }
+typedef struct {PVOID Maps[4];const G98_STREAM_IO*Stream;G98_RSC_RESULT*RscRes;} G98_RECLAIM_CTX;
+static const G98_RANGE G98ReclaimRanges[4]={{0x17a20000,0x2000},{0x17100000,0x1000},{0xf10a000,0x1000},{0xf118000,0x2000}};
+static PULONG G98ReclaimAddr(G98_RECLAIM_CTX*c,ULONG at,BOOLEAN write)
+{
+ ULONG i;if(at&3)return NULL;
+ for(i=0;i<4;i++)if(c->Maps[i]&&at>=G98ReclaimRanges[i].Base&&at-G98ReclaimRanges[i].Base+4<=G98ReclaimRanges[i].Bytes){
+  if(write&&i==1)return NULL;
+  return (PULONG)((PUCHAR)c->Maps[i]+at-G98ReclaimRanges[i].Base);
+ }
+ return NULL;
+}
+static int G98ReclaimRscRead(void*ctx,uint32_t at,uint32_t*v)
+{
+ G98_RECLAIM_CTX*c=(G98_RECLAIM_CTX*)ctx;if(!G98Available(c->Stream))return 0;
+ PULONG reg=G98ReclaimAddr(c,at,FALSE);if(!reg)return 0;*v=READ_REGISTER_ULONG(reg);return 1;
+}
+static int G98ReclaimRscWrite(void*ctx,uint32_t at,uint32_t v)
+{
+ G98_RECLAIM_CTX*c=(G98_RECLAIM_CTX*)ctx;if(!G98Available(c->Stream))return 0;
+ PULONG reg=G98ReclaimAddr(c,at,TRUE);if(!reg)return 0;
+ if((at==0x17a20d38||at==0x17a20d3c)&&c->RscRes&&c->RscRes->Stage==91){
+  if(!G98RscRestoreAllowed(c->RscRes,at,v))return 0;
+ }else if(!G98RscWriteAllowed(at,v))return 0;
+ WRITE_REGISTER_ULONG(reg,v);return 1;
+}
+static void G98ReclaimWait1(void*ctx)
+{
+ LARGE_INTEGER w;UNREFERENCED_PARAMETER(ctx);w.QuadPart=-10000;KeDelayExecutionThread(KernelMode,FALSE,&w);
+}
+static void G98ReclaimStaleSupply(const G98_STREAM_IO*stream)
+{
+ G98_RECLAIM_CTX c;G98_STATUS st;G98_RSC_RESULT*res=NULL;G98_RSC_IO rio;LARGE_INTEGER w;ULONG i;
+ RtlZeroMemory(&c,sizeof(c));c.Stream=stream;
+ G98HardwareStatus(&st);
+ if(!G98Available(stream)||!st.FirmwareMatch||st.Processors!=8||st.CurrentIrql!=PASSIVE_LEVEL)return;
+ res=(G98_RSC_RESULT*)ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*res),'85GR');
+ if(!res)return;
+ for(i=0;i<4;i++){
+  PHYSICAL_ADDRESS pa;pa.QuadPart=(LONGLONG)G98ReclaimRanges[i].Base;
+  InterlockedIncrement(&G98MapCalls);
+  c.Maps[i]=MmMapIoSpaceEx(pa,G98ReclaimRanges[i].Bytes,(i==1?PAGE_READONLY:PAGE_READWRITE)|PAGE_NOCACHE);
+  if(!c.Maps[i])goto done;
+ }
+ /* Drive GPIO 24 (RST) LOW & restore baseline 0x201 */
+ {
+  PULONG g24=(PULONG)c.Maps[3];
+  if(READ_REGISTER_ULONG(g24+1)&2u){WRITE_REGISTER_ULONG(g24+1,0u);w.QuadPart=-100000;KeDelayExecutionThread(KernelMode,FALSE,&w);}
+  if(READ_REGISTER_ULONG(g24)!=0x201u)WRITE_REGISTER_ULONG(g24,0x201u);
+ }
+ /* Drive GPIO 10 (AVDD) OFF & restore baseline 1 */
+ {
+  PULONG g10=(PULONG)c.Maps[2];
+  if(READ_REGISTER_ULONG(g10+1)&2u){WRITE_REGISTER_ULONG(g10+1,0u);w.QuadPart=-100000;KeDelayExecutionThread(KernelMode,FALSE,&w);}
+  if(READ_REGISTER_ULONG(g10)!=1u)WRITE_REGISTER_ULONG(g10,1u);
+ }
+ /* Restore GPIO 25 (IRQ) baseline 1 & clear latched IRQ */
+ {
+  PULONG g25=(PULONG)((PUCHAR)c.Maps[3]+0x1000);
+  if(READ_REGISTER_ULONG(g25)!=1u)WRITE_REGISTER_ULONG(g25,1u);
+  if(READ_REGISTER_ULONG(g25+3))WRITE_REGISTER_ULONG(g25+3,0u);
+ }
+ /* Release stuck-ON PMIC LDO 0x40804 via RSC OFF_NO_ACK, then normalize RESP_DATA via 0x40808 read */
+ rio.Context=&c;rio.Read=G98ReclaimRscRead;rio.Write=G98ReclaimRscWrite;rio.WaitMillisecond=G98ReclaimWait1;
+ RtlZeroMemory(res,sizeof(*res));c.RscRes=res;
+ G98Transfer(&rio,res,0x40804u,0u,G98_OFF_NO_ACK);
+ RtlZeroMemory(res,sizeof(*res));c.RscRes=res;
+ G98Transfer(&rio,res,0x40808u,0u,G98_READ);
+ w.QuadPart=-200000;KeDelayExecutionThread(KernelMode,FALSE,&w);
+ done:
+ for(i=4;i>0;i--)if(c.Maps[i-1])MmUnmapIoSpace(c.Maps[i-1],G98ReclaimRanges[i-1].Bytes);
+ ExFreePoolWithTag(res,'85GR');
+}
 int G98HardwareAdmit(const G98_STREAM_IO*stream,G98_TRIAL*out)
 {
- /* 2026-11-27: re-verify on every admission instead of latching. Before, any abnormal session end (a torn
-  * multi-finger frame) followed by one observation of the touch supply outside its exact off pattern set
-  * G98ObserverFault for the lifetime of the driver image: touch stayed dead until reboot (the lock/unlock
-  * symptom), and even re-enabling the device re-latched it. The safety property is unchanged - the controller is
-  * only powered after a read-only PMIC observation shows the supply off and the fixed registers unchanged - but a
-  * failed check now refuses just this attempt; the worker retries. */
+ /* Re-verify on every admission; if a prior abnormal stop left LDO 0x40804 ON
+  * (0xC7/0x87) or touch GPIOs non-baseline (code 1005), cleanly reclaim the
+  * rail and GPIOs once and re-verify before admitting the trial. */
  G98_PMIC observed;
  RtlZeroMemory(out,sizeof(*out));
  if(!G98Available(stream))return G334AdmitFailure(out,1,NULL);
  InterlockedExchange(&G98ObserverFault,0);
  InterlockedExchange(&G98ObserverAttempts,0);
  G98HardwarePmic(&observed,stream);                       /* attempt 1 of this admission */
+ if((observed.Observer.Code==1005)||
+    (observed.Observer.Code==0&&observed.FixedRegistersUnchanged&&!InterlockedCompareExchange(&G98OffPmicVerified,0,0))){
+  G98ReclaimStaleSupply(stream);
+  InterlockedExchange(&G98ObserverFault,0);
+  InterlockedExchange(&G98ObserverAttempts,0);
+  G98HardwarePmic(&observed,stream);
+ }
  if(observed.Observer.Code||!observed.FixedRegistersUnchanged){InterlockedExchange(&G98ObserverAttempts,0);return G334AdmitFailure(out,4,&observed);}
  if(!InterlockedCompareExchange(&G98OffPmicVerified,0,0)){InterlockedExchange(&G98ObserverAttempts,0);return G334AdmitFailure(out,5,&observed);}
  InterlockedExchange(&G98TrialUsed,0);

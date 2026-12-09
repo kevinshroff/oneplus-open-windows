@@ -533,8 +533,9 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
                             SendCmd(s, io, 6u, (uint16_t)CK_AUD_CID, p2);
                             s->Aud.Local[i].State = 0;
                             if(s->Aud.CurrentOffers) s->Aud.CurrentOffers--;
-                            QueueAudIntent(s, io);
-                            QueueAudIntent(s, io);
+                            while(s->Aud.CurrentOffers < 8u){
+                                if(!QueueAudIntent(s, io)) break;
+                            }
                         }
                         break;
                     }
@@ -761,7 +762,7 @@ int CkGlPoll(CK_GL_STATE *s, const CK_GL_IO *io, uint64_t now_us){
 
     /* 4. Pump adsp_apps (AudioReach GPR) SPF readiness probe + userspace TX queue */
     if(s->Aud.OpenAcked && s->Aud.RemoteOpen && !s->CloseRequested){
-        while(s->Aud.CurrentOffers < 2u){
+        while(s->Aud.CurrentOffers < 8u){
             if(!QueueAudIntent(s, io)) break;
             progress = 1;
         }

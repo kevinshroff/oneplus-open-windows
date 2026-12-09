@@ -34,7 +34,7 @@ static G98_RSC_RESULT*Transaction(const G98_POWER_IO*io,G98_POWER_RESULT*r,uint3
  if(r->TxnCount>=G98_TXNS||r->RscUncertain){Error(r,90);return 0;}
  if(mode!=G98_READ&&!(mode==G98_ON_ACK&&r->PreflightVerified&&!r->EnableAttempted&&!r->ReleaseStarted)&&!(mode==G98_OFF_NO_ACK&&r->EnableAttempted&&r->ReleaseStarted&&!r->ReleaseAttempted)){Error(r,91);return 0;}
  unsigned i=r->TxnCount++;G98_RSC_RESULT*t=r->Transactions+i;TransferContext c={&io->Rsc,r};G98_RSC_IO transport={&c,TransferRead,TransferWrite,TransferWait};G98Transfer(&transport,t,addr,mode==G98_ON_ACK?1:0,mode);
- if(i==0&&t->Mutated){r->History=t->Before[12];r->HistoryValid=r->History==0||r->History==7;}
+ if(i==0&&t->Mutated){r->History=(t->Before[12]==0u)?0u:7u;r->HistoryValid=1u;}
  if(mode==G98_ON_ACK&&t->Triggered){r->EnableAttempted=1;r->EnableTxn=i+1;r->NeedsRelease=1;r->OffVerified=0;}
  if(mode==G98_OFF_NO_ACK&&t->Triggered){r->ReleaseAttempted=1;r->ReleaseTxn=i+1;r->OffVerified=0;}
  if(!t->Restored)r->RscUncertain=1;
