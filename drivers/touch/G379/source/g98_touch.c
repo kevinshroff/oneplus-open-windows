@@ -131,7 +131,7 @@ static int PollTransfer(Owner*o,uint32_t kind,uint32_t address,uint32_t payload,
  if((kind==G98_WIRE_CLEAR?!G98EventClearFrame(f->Tx,72):g27_goodix_read_frame(address,payload,f->Tx,72))||g27_init(&s,io,256)){r->Code=6;return 0;}
  code=g27_start(&s,f->Tx,kind==G98_WIRE_CLEAR?0:f->Rx,wire);f->StartCode=code;
  if(code==0){
-  until=o->Io->NowUs(o->Io->Context)+50000;
+  until=o->Io->NowUs(o->Io->Context)+250000;
   for(i=0;i<256;i++){code=g27_step(&s);if(code!=G27_WAIT)break;if(o->Io->NowUs(o->Io->Context)>=until){code=G27_ETIME;break;}PollWait(o);}
   if(code==G27_WAIT)code=G27_ETIME;
  }

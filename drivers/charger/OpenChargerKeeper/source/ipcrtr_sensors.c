@@ -304,8 +304,8 @@ void CkIpcOnQrtrPacket(CK_IPC_STATE *ipc, const uint8_t *pkt, uint32_t len){
     if(ver != 1u || 32u + psize > len) return;
     ipc->RxPackets++;
 
-    /* Forward non-SNS-client QRTR packets to userspace RX ring (for tqftpserv, etc.) */
-    if(!(type == 1u && dst_port == QRTR_CLIENT_PORT)){
+    /* Forward non-SNS-client QRTR packets (and initial SNS client packets for diagnostics) to userspace RX ring */
+    if(!(type == 1u && dst_port == QRTR_CLIENT_PORT) || ipc->IndPackets < 8u){
         EnqueueRx(ipc, pkt, len);
     }
 
@@ -346,7 +346,7 @@ void CkIpcOnQrtrPacket(CK_IPC_STATE *ipc, const uint8_t *pkt, uint32_t len){
         uint8_t  qtype = pay[0];
         uint16_t mid   = R16(pay + 3);
         uint16_t mlen  = R16(pay + 5);
-        if(qtype == 0x04u && mid == 0x0021u && 7u + mlen <= psize){
+        if(qtype == 0x04u && (mid == 0x0021u || mid == 0x0022u) && 7u + mlen <= psize){
             ipc->IndPackets++;
             uint32_t off = 7u, end = 7u + mlen;
             while(off + 3u <= end){

@@ -296,7 +296,7 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
             }
         } else if(p1 == CK_FRPC_CID){
             s->Frpc.OpenAcked = 1u;
-            while(s->Frpc.CurrentOffers < 4u){
+            while(s->Frpc.CurrentOffers < 8u){
                 if(!QueueFrpcIntent(s, io)) break;
             }
         }
@@ -343,6 +343,12 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
                         if(s->Ipc.Remote[i].State == 0){ slot = i; break; }
                     }
                 }
+                if(slot == CK_IPC_INTENTS){
+                    uint32_t minSz = 0xFFFFFFFFu;
+                    for(uint32_t i=0;i<CK_IPC_INTENTS;i++){
+                        if(s->Ipc.Remote[i].State == 1 && s->Ipc.Remote[i].Bytes < minSz){ minSz = s->Ipc.Remote[i].Bytes; slot = i; }
+                    }
+                }
                 if(slot < CK_IPC_INTENTS){
                     s->Ipc.Remote[slot].Id = id;
                     s->Ipc.Remote[slot].Bytes = sz;
@@ -376,6 +382,7 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
             }
             s->Aud.IntentReqPending = 0;
         } else if(s->Frpc.RemoteOpen && p1 == s->Frpc.RemoteCid && p2 >= 1u && n >= 8u + p2*8u){
+            s->Frpc.RxIntentCount += p2;
             for(uint32_t k=0;k<p2;k++){
                 uint32_t sz = U32(f+8+k*8), id = U32(f+12+k*8);
                 uint32_t slot = CK_FRPC_INTENTS;
@@ -385,6 +392,12 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
                 if(slot == CK_FRPC_INTENTS){
                     for(uint32_t i=0;i<CK_FRPC_INTENTS;i++){
                         if(s->Frpc.Remote[i].State == 0){ slot = i; break; }
+                    }
+                }
+                if(slot == CK_FRPC_INTENTS){
+                    uint32_t minSz = 0xFFFFFFFFu;
+                    for(uint32_t i=0;i<CK_FRPC_INTENTS;i++){
+                        if(s->Frpc.Remote[i].State == 1 && s->Frpc.Remote[i].Bytes < minSz){ minSz = s->Frpc.Remote[i].Bytes; slot = i; }
                     }
                 }
                 if(slot < CK_FRPC_INTENTS){
@@ -421,6 +434,7 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
                 }
             }
         } else if(s->Frpc.RemoteOpen && p1 == s->Frpc.RemoteCid){
+            s->Frpc.RxDoneCount++;
             for(uint32_t i=0;i<CK_FRPC_INTENTS;i++){
                 if(s->Frpc.Remote[i].State == 2 && s->Frpc.Remote[i].Id == p2){
                     s->Frpc.Remote[i].State = (cmd == 14u) ? 1 : 0;
@@ -442,12 +456,21 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
             uint32_t ok = (p2 && p2 <= CK_AUD_BUF) ? 1u : 0u;
             if(ok) QueueAudIntent(s, io);
             SendCmd(s, io, 8u, (uint16_t)CK_AUD_CID, ok);
+        } else if(s->Frpc.RemoteOpen && p1 == s->Frpc.RemoteCid){
+            uint32_t ok = (p2 && p2 <= CK_FRPC_BUF) ? 1u : 0u;
+            if(ok) QueueFrpcIntent(s, io);
+            SendCmd(s, io, 8u, (uint16_t)CK_FRPC_CID, ok);
         }
         break;
     case 8u: /* RX_INTENT_REQ_ACK */
         if(p1 == s->RemoteCid && p2 == 0u) s->IntentRequestPending = 0;
         else if(s->Ipc.RemoteOpen && p1 == s->Ipc.RemoteCid && p2 == 0u) s->Ipc.IntentReqPending = 0;
         else if(s->Aud.RemoteOpen && p1 == s->Aud.RemoteCid && p2 == 0u){ s->Aud.IntentReqPending = 0; if(s->Aud.TxHead != s->Aud.TxTail) s->Aud.TxTail = (s->Aud.TxTail + 1u) % CK_AUD_QSLOTS; }
+        else if(s->Frpc.RemoteOpen && p1 == s->Frpc.RemoteCid){
+            s->Frpc.IntentReqAckCount++;
+            s->Frpc.IntentReqAckLast = p2;
+            if(p2 == 0u) s->Frpc.IntentReqPending = 0;
+        }
         break;
     case 9u:  /* TX_DATA */
     case 12u: /* TX_DATA_CONT */
@@ -492,7 +515,9 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
                             SendCmd(s, io, 6u, (uint16_t)CK_IPC_CID, p2);
                             s->Ipc.Local[i].State = 0;
                             if(s->Ipc.CurrentOffers) s->Ipc.CurrentOffers--;
-                            QueueIpcIntent(s, io);
+                            while(s->Ipc.CurrentOffers < 8u){
+                                if(!QueueIpcIntent(s, io)) break;
+                            }
                         }
                         break;
                     }
@@ -564,8 +589,9 @@ static void HandleRx(CK_GL_STATE *s, const CK_GL_IO *io, const uint8_t *f, uint3
                             SendCmd(s, io, 6u, (uint16_t)CK_FRPC_CID, p2);
                             s->Frpc.Local[i].State = 0;
                             if(s->Frpc.CurrentOffers) s->Frpc.CurrentOffers--;
-                            QueueFrpcIntent(s, io);
-                            QueueFrpcIntent(s, io);
+                            while(s->Frpc.CurrentOffers < 8u){
+                                if(!QueueFrpcIntent(s, io)) break;
+                            }
                         }
                         break;
                     }
@@ -730,7 +756,7 @@ int CkGlPoll(CK_GL_STATE *s, const CK_GL_IO *io, uint64_t now_us){
     }
     /* 3. Pump IPCRTR (QRTR/SSC Sensors) TX queue if channel is open */
     if(s->Ipc.OpenAcked && s->Ipc.RemoteOpen && !s->CloseRequested){
-        while(s->Ipc.CurrentOffers < 4u){
+        while(s->Ipc.CurrentOffers < 8u){
             if(!QueueIpcIntent(s, io)) break;
             progress = 1;
         }
@@ -816,27 +842,40 @@ int CkGlPoll(CK_GL_STATE *s, const CK_GL_IO *io, uint64_t now_us){
         }
     }
 
-    /* 5. Pump fastrpcglink-apps-dsp TX if pending */
-    if(s->Frpc.OpenAcked && s->Frpc.RemoteOpen && s->Frpc.TxPending && !s->CloseRequested){
-        uint32_t txl = s->Frpc.TxLen;
-        uint32_t ridx = CK_FRPC_INTENTS;
-        for(uint32_t i=0;i<CK_FRPC_INTENTS;i++){
-            if(s->Frpc.Remote[i].State == 1 && s->Frpc.Remote[i].Bytes >= txl){ ridx = i; break; }
+    /* 5. Pump fastrpcglink-apps-dsp intents and TX if pending */
+    if(s->Frpc.OpenAcked && s->Frpc.RemoteOpen && !s->CloseRequested){
+        while(s->Frpc.CurrentOffers < 8u){
+            if(!QueueFrpcIntent(s, io)) break;
+            progress = 1;
         }
-        if(ridx == CK_FRPC_INTENTS){
-            if(!s->Frpc.IntentReqPending){
-                if(SendCmd(s, io, 7u, (uint16_t)CK_FRPC_CID, txl)){ s->Frpc.IntentReqPending = 1u; progress = 1; }
+        if(s->Frpc.TxPending){
+            uint32_t txl = s->Frpc.TxLen;
+            uint32_t ridx = CK_FRPC_INTENTS;
+            for(uint32_t i=0;i<CK_FRPC_INTENTS;i++){
+                if(s->Frpc.Remote[i].State == 1 && s->Frpc.Remote[i].Bytes >= txl){ ridx = i; break; }
             }
-        } else if(txl <= 64u){
-            uint8_t f[80];
-            Zero(f, 80u);
-            P16(f+0, 9u); P16(f+2, (uint16_t)CK_FRPC_CID); P32(f+4, s->Frpc.Remote[ridx].Id);
-            P32(f+8, txl); P32(f+12, 0u);
-            for(uint32_t k=0;k<txl;k++) f[16u+k] = s->Frpc.TxBuf[k];
-            if(SendFrame(s, io, f, 16u + txl)){
-                s->Frpc.Remote[ridx].State = 2;
-                s->Frpc.TxPending = 0u;
-                progress = 1;
+            if(ridx == CK_FRPC_INTENTS){
+                if(s->Frpc.IntentReqPending && now_us > s->Frpc.IntentReqSinceUs + 500000ULL){
+                    s->Frpc.IntentReqPending = 0u;
+                }
+                if(!s->Frpc.IntentReqPending){
+                    if(SendCmd(s, io, 7u, (uint16_t)CK_FRPC_CID, txl)){
+                        s->Frpc.IntentReqPending = 1u;
+                        s->Frpc.IntentReqSinceUs = now_us;
+                        progress = 1;
+                    }
+                }
+            } else if(txl <= 64u){
+                uint8_t f[80];
+                Zero(f, 80u);
+                P16(f+0, 9u); P16(f+2, (uint16_t)CK_FRPC_CID); P32(f+4, s->Frpc.Remote[ridx].Id);
+                P32(f+8, txl); P32(f+12, 0u);
+                for(uint32_t k=0;k<txl;k++) f[16u+k] = s->Frpc.TxBuf[k];
+                if(SendFrame(s, io, f, 16u + txl)){
+                    s->Frpc.Remote[ridx].State = 2;
+                    s->Frpc.TxPending = 0u;
+                    progress = 1;
+                }
             }
         }
     }

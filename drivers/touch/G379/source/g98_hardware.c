@@ -502,14 +502,137 @@ static void G98ReclaimStaleSupply(const G98_STREAM_IO*stream)
  for(i=4;i>0;i--)if(c.Maps[i-1])MmUnmapIoSpace(c.Maps[i-1],G98ReclaimRanges[i-1].Bytes);
  ExFreePoolWithTag(res,'85GR');
 }
+static void G98ReclaimStaleSpi(const G98_STREAM_IO*stream,BOOLEAN forceInspect)
+{
+ static const G98_RANGE ranges[4]={{0x152000,0x1000},{0x118000,0x1000},{0xf12c000,0x4000},{0xa90000,0x1000}};
+ PVOID maps[4]={NULL,NULL,NULL,NULL};
+ G98_STATUS st;ULONG i,p,vote,k;BOOLEAN pinsDirty=FALSE,weVoted=FALSE;
+ G98HardwareStatus(&st);
+ if(!G98Available(stream)||!st.FirmwareMatch||st.Processors!=8||st.CurrentIrql!=PASSIVE_LEVEL)return;
+ for(i=0;i<4;i++){
+  PHYSICAL_ADDRESS pa;pa.QuadPart=(LONGLONG)ranges[i].Base;
+  InterlockedIncrement(&G98MapCalls);
+  maps[i]=MmMapIoSpaceEx(pa,ranges[i].Bytes,(i==1?PAGE_READONLY:PAGE_READWRITE)|PAGE_NOCACHE);
+  if(!maps[i])goto done;
+ }
+ {
+  PULONG voteReg=(PULONG)((PUCHAR)maps[0]+0x08);
+  PULONG cbcrReg=(PULONG)((PUCHAR)maps[1]+0x4e4);
+  PULONG se=(PULONG)maps[3];
+  vote=READ_REGISTER_ULONG(voteReg);
+  for(p=0;p<4;p++){
+   PULONG gp=(PULONG)((PUCHAR)maps[2]+p*0x1000);
+   if(READ_REGISTER_ULONG(gp)!=1u||READ_REGISTER_ULONG(gp+3)!=0u)pinsDirty=TRUE;
+  }
+  if(!(vote&G98_SPI_VOTE_SE4)&&!pinsDirty&&!forceInspect)goto done;
+  /* Disconnect SPI pads (GPIO 44..47 -> idle 1) before clocking/flushing SE4 */
+  for(p=0;p<4;p++){
+   PULONG gp=(PULONG)((PUCHAR)maps[2]+p*0x1000);
+   if(READ_REGISTER_ULONG(gp)!=1u)WRITE_REGISTER_ULONG(gp,1u);
+   if(READ_REGISTER_ULONG(gp+3)!=0u)WRITE_REGISTER_ULONG(gp+3,0u);
+  }
+  KeStallExecutionProcessor(10);
+  /* Ensure SE4 clock is temporarily active so we can inspect/quiesce FIFOs & IRQs */
+  if(!(vote&G98_SPI_VOTE_SE4)){
+   WRITE_REGISTER_ULONG(voteReg,vote|G98_SPI_VOTE_SE4);
+   weVoted=TRUE;
+  }
+  for(k=0;k<20;k++){if(!(READ_REGISTER_ULONG(cbcrReg)&0x80000000u))break;KeStallExecutionProcessor(10);}
+  if(!(READ_REGISTER_ULONG(cbcrReg)&0x80000000u)){
+   ULONG men=READ_REGISTER_ULONG(se+(0x614/4));
+   if(men&0x80u)WRITE_REGISTER_ULONG(se+(0x614/4),men&~0x80u);
+   WRITE_REGISTER_ULONG(se+(0xe18/4),0u);
+   WRITE_REGISTER_ULONG(se+(0xe1c/4),0u);
+   WRITE_REGISTER_ULONG(se+(0x80c/4),0u);
+   /* 1. If a Master command is already active, cancel then abort it */
+   if(READ_REGISTER_ULONG(se+(0x040/4))&0x1u){
+    WRITE_REGISTER_ULONG(se+(0x604/4),4u);
+    for(k=0;k<500;k++){
+     for(ULONG d=0;d<64&&(READ_REGISTER_ULONG(se+(0x804/4))&0x01ffffffu);d++)(void)READ_REGISTER_ULONG(se+(0x780/4));
+     if(!(READ_REGISTER_ULONG(se+(0x040/4))&0x1u))break;
+     KeStallExecutionProcessor(10);
+    }
+    if(READ_REGISTER_ULONG(se+(0x040/4))&0x1u){
+     WRITE_REGISTER_ULONG(se+(0x604/4),2u);
+     for(k=0;k<500;k++){
+      for(ULONG d=0;d<64&&(READ_REGISTER_ULONG(se+(0x804/4))&0x01ffffffu);d++)(void)READ_REGISTER_ULONG(se+(0x780/4));
+      if(!(READ_REGISTER_ULONG(se+(0x040/4))&0x1u))break;
+      KeStallExecutionProcessor(10);
+     }
+    }
+   }
+   /* 2. If TX FIFO still holds stale words with M_CMD_ACTIVE==0 (e.g. 0x20000001 after
+    * an aborted/timed-out transfer), GENI ignores CANCEL/ABORT while idle. With GPIO
+    * 44..47 already disconnected above, kick a short SPI_TX_ONLY command to drain/abort
+    * the stuck TX FIFO words cleanly back to 0. */
+   if((READ_REGISTER_ULONG(se+(0x800/4))&0x0fffffffu)&&!(READ_REGISTER_ULONG(se+(0x040/4))&0x1u)){
+    ULONG oldClk=READ_REGISTER_ULONG(se+(0x048/4));
+    if(!(oldClk&1u))WRITE_REGISTER_ULONG(se+(0x048/4),0x141u);
+    for(ULONG pass=0;pass<20&&(READ_REGISTER_ULONG(se+(0x800/4))&0x0fffffffu);pass++){
+     ULONG m0=READ_REGISTER_ULONG(se+(0x610/4));
+     if(m0)WRITE_REGISTER_ULONG(se+(0x618/4),m0);
+     WRITE_REGISTER_ULONG(se+(0x26c/4),4u);
+     WRITE_REGISTER_ULONG(se+(0x600/4),0x08000000u); /* SPI_TX_ONLY */
+     for(k=0;k<100;k++){
+      if(!(READ_REGISTER_ULONG(se+(0x040/4))&0x1u))break;
+      KeStallExecutionProcessor(10);
+     }
+     if(READ_REGISTER_ULONG(se+(0x040/4))&0x1u){
+      WRITE_REGISTER_ULONG(se+(0x604/4),4u);
+      for(k=0;k<200;k++){if(!(READ_REGISTER_ULONG(se+(0x040/4))&0x1u))break;KeStallExecutionProcessor(10);}
+      if(READ_REGISTER_ULONG(se+(0x040/4))&0x1u){
+       WRITE_REGISTER_ULONG(se+(0x604/4),2u);
+       for(k=0;k<200;k++){if(!(READ_REGISTER_ULONG(se+(0x040/4))&0x1u))break;KeStallExecutionProcessor(10);}
+      }
+     }
+    }
+    if(!(oldClk&1u))WRITE_REGISTER_ULONG(se+(0x048/4),oldClk);
+   }
+   /* 3. Cancel/abort any active Secondary command */
+   if(READ_REGISTER_ULONG(se+(0x040/4))&0x1000u){
+    WRITE_REGISTER_ULONG(se+(0x634/4),4u);
+    for(k=0;k<200;k++){if(!(READ_REGISTER_ULONG(se+(0x040/4))&0x1000u))break;KeStallExecutionProcessor(10);}
+    if(READ_REGISTER_ULONG(se+(0x040/4))&0x1000u){
+     WRITE_REGISTER_ULONG(se+(0x634/4),2u);
+     for(k=0;k<200;k++){if(!(READ_REGISTER_ULONG(se+(0x040/4))&0x1000u))break;KeStallExecutionProcessor(10);}
+    }
+   }
+   /* 4. Drain any remaining RX FIFO words and clear latched M/S IRQs */
+   for(k=0;k<256;k++){
+    if(!(READ_REGISTER_ULONG(se+(0x804/4))&0x01ffffffu))break;
+    (void)READ_REGISTER_ULONG(se+(0x780/4));
+   }
+   {
+    ULONG m=READ_REGISTER_ULONG(se+(0x610/4));
+    ULONG s=READ_REGISTER_ULONG(se+(0x640/4));
+    if(m)WRITE_REGISTER_ULONG(se+(0x618/4),m);
+    if(s)WRITE_REGISTER_ULONG(se+(0x648/4),s);
+   }
+  }
+  {
+   ULONG cur=READ_REGISTER_ULONG(voteReg);
+   if((cur&G98_SPI_VOTE_SE4)&&(weVoted||(vote&G98_SPI_VOTE_SE4))){
+    WRITE_REGISTER_ULONG(voteReg,cur&~G98_SPI_VOTE_SE4);
+    for(k=0;k<200;k++){
+     if(READ_REGISTER_ULONG(cbcrReg)==0x80004000u)break;
+     KeStallExecutionProcessor(10);
+    }
+   }
+  }
+ }
+ done:
+ for(i=4;i>0;i--)if(maps[i-1])MmUnmapIoSpace(maps[i-1],ranges[i-1].Bytes);
+}
 int G98HardwareAdmit(const G98_STREAM_IO*stream,G98_TRIAL*out)
 {
- /* Re-verify on every admission; if a prior abnormal stop left LDO 0x40804 ON
-  * (0xC7/0x87) or touch GPIOs non-baseline (code 1005), cleanly reclaim the
-  * rail and GPIOs once and re-verify before admitting the trial. */
+ /* Re-verify on every admission; unconditionally reclaim any wedged SE4 SPI
+  * vote/pads/TX-FIFO left by an abnormal stop (e.g. G98_POLL_QUIET during Modern
+  * Standby), and if LDO 0x40804 or touch GPIOs are non-baseline, reclaim the
+  * supply and re-verify before admitting the trial. */
  G98_PMIC observed;
  RtlZeroMemory(out,sizeof(*out));
  if(!G98Available(stream))return G334AdmitFailure(out,1,NULL);
+ G98ReclaimStaleSpi(stream,!InterlockedCompareExchange(&G98LastReleaseVerified,0,0));
  InterlockedExchange(&G98ObserverFault,0);
  InterlockedExchange(&G98ObserverAttempts,0);
  G98HardwarePmic(&observed,stream);                       /* attempt 1 of this admission */

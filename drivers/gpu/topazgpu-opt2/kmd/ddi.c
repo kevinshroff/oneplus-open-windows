@@ -13,6 +13,12 @@
 VOID DispAllocCreated(TGPU_ALLOCATION *Al);
 ULONG DispRefreshHz(VOID);
 ULONG DispFlipQueueDepth(VOID);
+D3DDDI_ROTATION DispRotationD3d(VOID);
+VOID DispScanLock(VOID);
+VOID DispScanUnlock(VOID);
+NTSTATUS DispIsSupportedVidPn(PDXGKRNL_INTERFACE Dxgk, DXGKARG_ISSUPPORTEDVIDPN *A);
+NTSTATUS DispUpdateActivePath(const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *A);
+VOID DispQueryVidPnHwCap(DXGKARG_QUERYVIDPNHWCAPABILITY *A);
 
 typedef struct _TGPU_ADAPTER {
     PDEVICE_OBJECT       Pdo;
@@ -542,34 +548,39 @@ PUCHAR AllocPixels(TGPU_ALLOCATION *Al)
 VOID AllocMapAperture(TGPU_ALLOCATION *Al, PMDL Mdl, ULONG MdlOffset, SIZE_T Pages)
 {
     PMDL m = Mdl;
+    PMDL partial = NULL;
     PVOID va;
 
     if (Al == NULL || Mdl == NULL || Al->Bo != NULL) {
         return;                                          /* UMD allocations use their BO */
     }
+    DispScanLock();
     AllocUnmapAperture(Al);
     if (MdlOffset != 0) {
         m = IoAllocateMdl((PUCHAR)MmGetMdlVirtualAddress(Mdl) + (SIZE_T)MdlOffset * PAGE_SIZE,
                           (ULONG)(Pages * PAGE_SIZE), FALSE, FALSE, NULL);
         if (m == NULL) {
+            DispScanUnlock();
             return;
         }
         IoBuildPartialMdl(Mdl, m, (PUCHAR)MmGetMdlVirtualAddress(Mdl) + (SIZE_T)MdlOffset * PAGE_SIZE,
                           (ULONG)(Pages * PAGE_SIZE));
-        Al->ApPartial = m;
+        partial = m;
     }
     va = MmMapLockedPagesSpecifyCache(m, KernelMode, MmCached, NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
     if (va == NULL) {
         LogPrint("alloc %p: aperture mapping of %u pages failed\n", Al, (ULONG)Pages);
-        if (Al->ApPartial != NULL) {
-            IoFreeMdl(Al->ApPartial);
-            Al->ApPartial = NULL;
+        if (partial != NULL) {
+            IoFreeMdl(partial);
         }
+        DispScanUnlock();
         return;
     }
+    Al->ApPartial = partial;
     Al->ApMdl = m;
     Al->ApVa = va;
     Al->ApBytes = Pages * PAGE_SIZE;
+    DispScanUnlock();
 }
 
 VOID AllocUnmapAperture(TGPU_ALLOCATION *Al)
@@ -577,14 +588,18 @@ VOID AllocUnmapAperture(TGPU_ALLOCATION *Al)
     if (Al == NULL || Al->ApVa == NULL) {
         return;
     }
-    MmUnmapLockedPages(Al->ApVa, Al->ApMdl);
-    if (Al->ApPartial != NULL) {
-        IoFreeMdl(Al->ApPartial);
+    DispScanLock();
+    if (Al->ApVa != NULL) {
+        MmUnmapLockedPages(Al->ApVa, Al->ApMdl);
+        if (Al->ApPartial != NULL) {
+            IoFreeMdl(Al->ApPartial);
+        }
+        Al->ApVa = NULL;
+        Al->ApMdl = NULL;
+        Al->ApPartial = NULL;
+        Al->ApBytes = 0;
     }
-    Al->ApVa = NULL;
-    Al->ApMdl = NULL;
-    Al->ApPartial = NULL;
-    Al->ApBytes = 0;
+    DispScanUnlock();
 }
 
 VOID AllocRelease(TGPU_ALLOCATION *Al)
@@ -672,10 +687,14 @@ static NTSTATUS APIENTRY TgCreateAllocation(const HANDLE hAdapter, DXGKARG_CREAT
         ai->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
         ai->Flags.Value = 0;
         ai->Flags.CpuVisible = 1;
-        if (++count <= 40 || d == NULL) {
-            LogPrint("CreateAllocation %p: kind %u %ux%u pitch %u fmt %u bo %u size %u%s%s\n", al, al->Desc.kind,
-                     al->Desc.width, al->Desc.height, al->Desc.pitch, al->Desc.format, al->Desc.bo, (ULONG)al->Size,
-                     (al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) ? " primary" : "", d == NULL ? " (no desc)" : "");
+        {
+            static ULONG primCount;
+            BOOLEAN isPrim = (al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0;
+            if (++count <= 40 || d == NULL || (isPrim && ++primCount <= 40)) {
+                LogPrint("CreateAllocation %p: kind %u %ux%u pitch %u fmt %u bo %u size %u%s%s\n", al, al->Desc.kind,
+                         al->Desc.width, al->Desc.height, al->Desc.pitch, al->Desc.format, al->Desc.bo, (ULONG)al->Size,
+                         isPrim ? " primary" : "", d == NULL ? " (no desc)" : "");
+            }
         }
     }
     return STATUS_SUCCESS;
@@ -710,7 +729,7 @@ static NTSTATUS APIENTRY TgDescribeAllocation(const HANDLE hAdapter, DXGKARG_DES
     A->RefreshRate.Numerator = DispRefreshHz();
     A->RefreshRate.Denominator = 1;
     A->PrivateDriverFormatAttribute = 0;
-    A->Rotation = D3DDDI_ROTATION_IDENTITY;
+    A->Rotation = (al->Desc.flags & TOPAZGPU_ALLOC_F_PRIMARY) ? DispRotationD3d() : D3DDDI_ROTATION_IDENTITY;
     return STATUS_SUCCESS;
 }
 
@@ -811,9 +830,9 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
        handed flips a DMA buffer without private data and we answered STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER
        (0xC01E0001) forever: every DWM flip failed in pfnPresentCb with E_FAIL. */
     if (A->Flags.Flip) {
-        if (++count <= 400) {
-            LogPrint("Present: flip src %p dma %u priv %u\n", src->hDeviceSpecificAllocation, A->DmaSize,
-                     A->DmaBufferPrivateDataSize);
+        if (++count <= 400 || A->Flags.Rotate) {
+            LogPrint("Present: flip src %p flags %x rotFlag %u dma %u priv %u\n", src->hDeviceSpecificAllocation,
+                     A->Flags.Value, A->Flags.Rotate ? 1u : 0u, A->DmaSize, A->DmaBufferPrivateDataSize);
         }
         return STATUS_SUCCESS;
     }
@@ -1094,10 +1113,9 @@ static NTSTATUS TgQueryDeviceDescriptor(const PVOID Ctx, ULONG Uid, PDXGK_DEVICE
 
 static NTSTATUS APIENTRY TgIsSupportedVidPn(const HANDLE hAdapter, DXGKARG_ISSUPPORTEDVIDPN *A)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    A->IsVidPnSupported = TRUE;                          /* one source, one target: any topology of them */
-    LogPrint("IsSupportedVidPn %p -> yes\n", A->hDesiredVidPn);
-    return STATUS_SUCCESS;
+    NTSTATUS st = DispIsSupportedVidPn(&((TGPU_ADAPTER *)hAdapter)->Dxgk, A);
+    LogPrint("IsSupportedVidPn %p -> %s (%08x)\n", A->hDesiredVidPn, A->IsVidPnSupported ? "yes" : "no", st);
+    return st;
 }
 
 static NTSTATUS APIENTRY TgRecommendFunctionalVidPn(const HANDLE hAdapter, const DXGKARG_RECOMMENDFUNCTIONALVIDPN *const A)
@@ -1149,8 +1167,7 @@ static NTSTATUS APIENTRY TgUpdateActiveVidPnPresentPath(const HANDLE hAdapter,
                                                         const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *const A)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(A);
-    return STATUS_SUCCESS;
+    return DispUpdateActivePath(A);
 }
 
 #define VIDPN_STUB(Name, ArgType) \
@@ -1171,7 +1188,7 @@ static NTSTATUS APIENTRY TgGetScanLine(const HANDLE hAdapter, DXGKARG_GETSCANLIN
 static NTSTATUS APIENTRY TgQueryVidPnHWCapability(const HANDLE hAdapter, DXGKARG_QUERYVIDPNHWCAPABILITY *A)
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    RtlZeroMemory(&A->VidPnHWCaps, sizeof(A->VidPnHWCaps));
+    DispQueryVidPnHwCap(A);
     return STATUS_SUCCESS;
 }
 

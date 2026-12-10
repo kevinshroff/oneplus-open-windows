@@ -6,11 +6,11 @@
 #include <stdint.h>
 
 #define CK_IPC_CID         2u
-#define CK_IPC_INTENTS     8u
+#define CK_IPC_INTENTS     24u
 #define CK_IPC_BUF_BYTES   2048u
-#define CK_IPC_TXQ_SLOTS   16u
+#define CK_IPC_TXQ_SLOTS   32u
 #define CK_IPC_TXQ_MAX     1408u
-#define CK_IPC_RXQ_SLOTS   16u
+#define CK_IPC_RXQ_SLOTS   32u
 #define CK_IPC_RXQ_MAX     1408u
 #define CK_IPC_MAX_SVCS    24u
 

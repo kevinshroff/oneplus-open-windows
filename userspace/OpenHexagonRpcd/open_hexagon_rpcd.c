@@ -34,7 +34,7 @@
 #define FASTRPC_STATIC_HANDLE_REMOTECTL 0u
 #define FASTRPC_RMID_INIT_ATTACH     0u
 #define FASTRPC_RMID_INIT_ATTACH_SNS 8u
-#define SENSORS_PD_DOMAIN            2u
+#define SENSORS_PD_DOMAIN            0u /* ROOT_PD = 0 */
 
 #define FASTRPC_SCALARS(method, inbufs, outbufs) \
     ((((uint32_t)(method) & 0xFFu) << 24) | (((uint32_t)(inbufs) & 0xFFu) << 16) | (((uint32_t)(outbufs) & 0xFFu) << 8))
@@ -343,24 +343,31 @@ int main(int argc, char **argv) {
     DeviceIoControl(g_Ck, IOCTL_CK_SMMU_ADSP, smmuReq2, sizeof(smmuReq2), smmuRsp, sizeof(smmuRsp), &ret, NULL);
 
     g_Pid = (int32_t)GetCurrentProcessId();
-    /* 2. Attach to ADSP root PD (method 0 = FASTRPC_RMID_INIT_ATTACH, 1 in: tgid) */
-    uint32_t clientId = (uint32_t)g_Pid;
-    RPC_BUF attIn[1] = { { &clientId, sizeof(clientId) } };
+    /* 2. Try INIT_CREATE_STATIC (m=8, in=3: {tgid, namelen, 1}, "sensorspd", {iova, size}) */
+    const char *pdName = "sensorspd";
+    uint32_t pdNameLen = (uint32_t)strlen(pdName) + 1u;
+    uint32_t stArgs[3] = { (uint32_t)g_Pid, pdNameLen, 1u };
+    uint64_t pgDesc[2] = { FRPC_IOVA_BASE + 0x3000ULL, 4096ULL };
+    RPC_BUF att3[3] = { { stArgs, sizeof(stArgs) }, { (void*)pdName, pdNameLen }, { pgDesc, sizeof(pgDesc) } };
     int32_t rv = -1;
-    int rc = FastRpcInvoke(FASTRPC_INIT_HANDLE, FASTRPC_SCALARS(FASTRPC_RMID_INIT_ATTACH, 1, 0), attIn, 1, NULL, 0, &rv);
-    if (rc != 0 || (rv != 0 && (uint32_t)rv != 0x8000041Au)) {
-        printf("INIT_ATTACH(0) failed rc=%d rv=0x%X\n", rc, (uint32_t)rv);
-        return 3;
+    int rc = FastRpcInvoke(FASTRPC_INIT_HANDLE, FASTRPC_SCALARS(8u, 3, 0), att3, 3, NULL, 0, &rv);
+    printf("INIT_CREATE_STATIC(m=8, in=3, sensorspd, pgDesc) rc=%d rv=0x%X\n", rc, (uint32_t)rv);
+    fflush(stdout);
+    if (rc != 0 || rv != 0) {
+        uint32_t clientId = (uint32_t)g_Pid;
+        RPC_BUF att1[1] = { { &clientId, sizeof(clientId) } };
+        rc = FastRpcInvoke(FASTRPC_INIT_HANDLE, FASTRPC_SCALARS(0u, 1, 0), att1, 1, NULL, 0, &rv);
+        printf("INIT_ATTACH(m=0, in=1) rc=%d rv=0x%X\n", rc, (uint32_t)rv);
+        fflush(stdout);
+        if (rc != 0 || rv != 0) return 3;
     }
     printf("Attached to ADSP FastRPC! pid=%d rv=0x%X\n", g_Pid, (uint32_t)rv);
     fflush(stdout);
 
-    /* 3. Register adsp_default_listener (static handle 4, method 2) + adsp_listener_init2 (static handle 3, method 3) */
+    /* 3. Initialize adsp_listener_init2 (h=3, m=3) on ROOT_PD (pd=0) */
     uint32_t hListener = 3u;
     rc = FastRpcInvoke(hListener, FASTRPC_SCALARS(3 /*init2*/, 0, 0), NULL, 0, NULL, 0, &rv);
     printf("adsp_listener_init2(h=3,m=3) rc=%d rv=0x%X\n", rc, (uint32_t)rv);
-    rc = FastRpcInvoke(4u, FASTRPC_SCALARS(2 /*register*/, 0, 0), NULL, 0, NULL, 0, &rv);
-    printf("adsp_default_listener_register(h=4,m=2) rc=%d rv=0x%X\n", rc, (uint32_t)rv);
     fflush(stdout);
 
     uint32_t prevCtx = 0;
@@ -371,12 +378,12 @@ int main(int argc, char **argv) {
 
     for (int iter = 0; iter < 5; iter++) {
         uint32_t reqHdr[4] = { prevCtx, (uint32_t)prevResult, outBufLen, (uint32_t)sizeof(inBuf) };
-        uint32_t rspHdr[5] = { 0, 0, 0, 0, 0 }; /* ctx, handle, sc, inBufsLen, outBufsLen */
+        uint32_t rspHdr[4] = { 0, 0, 0, 0 }; /* ctx, handle, sc, bufsLenReq (16B!) */
         RPC_BUF inB[2]  = { { reqHdr, 16u }, { outBuf, outBufLen } };
-        RPC_BUF outB[2] = { { rspHdr, 20u }, { inBuf, sizeof(inBuf) } };
+        RPC_BUF outB[2] = { { rspHdr, 16u }, { inBuf, sizeof(inBuf) } };
         rc = FastRpcInvoke(hListener, FASTRPC_SCALARS(4 /*next2*/, 2, 2), inB, 2, outB, 2, &rv);
-        printf("next2[%d]: rc=%d rv=0x%X ctx=0x%X h=0x%X sc=0x%X inLen=%u outLen=%u\n",
-               iter, rc, (uint32_t)rv, rspHdr[0], rspHdr[1], rspHdr[2], rspHdr[3], rspHdr[4]);
+        printf("next2[%d]: rc=%d rv=0x%X ctx=0x%X h=0x%X sc=0x%X reqLen=%u\n",
+               iter, rc, (uint32_t)rv, rspHdr[0], rspHdr[1], rspHdr[2], rspHdr[3]);
         fflush(stdout);
         if (rc != 0 || rv != 0) {
             Sleep(200);

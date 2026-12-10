@@ -37,7 +37,7 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 
 - [x] Windows framebuffer desktop.
 - [x] Usable desktop scaling.
-- [x] Accelerated presentation (Adreno 740 DWM composition, zero-copy MDP scanout at 120 Hz via `topazgpu_opt2_v3.sys` + `ogpu_d3d10.dll`).
+- [x] Accelerated presentation (Adreno 740 DWM composition, zero-copy MDP scanout at 120 Hz via `topazgpu_opt2_v8.sys` + `ogpu_d3d10.dll`, with full WDDM 1.3 `0°`/`90°`/`180°`/`270°` GPU-rotated display orientation at 120 Hz zero-copy + CB4 LRU slot eviction).
 - [x] Brightness management (MIPI DCS `0x51` via Windows brightness slider / WMI `WmiMonitorBrightness`).
 - [x] Display sleep/wake lifecycle (screen-off backlight 0 + Modern Standby wake verified at 8 ms).
 
@@ -54,7 +54,7 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 - [x] Native HID/VHF input.
 - [x] Sustained touch demonstrated by physical use.
 - [ ] Complete fold/panel/stylus/palm coverage.
-- [x] General suspend/resume qualification (persistent S0 `D3 -> D0` wake recovery & shared clock-vote ownership in `OpenG98`).
+- [x] General suspend/resume qualification (persistent S0 `D3 -> D0` wake recovery, shared `0x00152008` bit 26 clock-vote ownership, `GPIO 44..47` pinmux reclaim, and wedged GENI SE4 TX FIFO cancel/abort recovery in `OpenG98.sys`; post-standby wake soak check pending physical wake).
 
 ## Physical buttons — 3/3 complete
 
@@ -62,7 +62,7 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 - [x] Physical power-button display-off test.
 - [x] Physical second-press wake test (`CsExitReason=0x1 Power Button` verified in `powercfg /sleepstudy`).
 
-## GPU / WDDM — 9/9 complete
+## GPU / WDDM & Video — 9/10 complete
 
 - [x] Kernel resource/ownership foundations.
 - [x] GMU firmware and HFI acknowledgements.
@@ -72,7 +72,8 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 - [x] Repeatable submission, interrupts and completion.
 - [x] A740 WDDM memory/scheduling/DDI integration (`topazgpu_v12.sys`).
 - [x] Hardware-backed userspace graphics integration (Mesa Turnip Vulkan 1.3 + Mesa Zink OpenGL 4.6 + DXVK 3.1.1 D3D11).
-- [x] Accelerated DWM desktop presentation (`topazgpu_opt2.sys` + `ogpu_d3d10.dll`, 2026-11-25).
+- [x] Accelerated DWM desktop presentation + WDDM 1.3 0°/90°/180°/270° rotation (`topazgpu_opt2_v8.sys` + `ogpu_d3d10.dll`).
+- [ ] Hardware video decode/encode (Qualcomm Iris VPU30 `0x0AA00000` blocked on missing signed `vpu30_4v.mbn` firmware + TZ SCM PAS/HFI Gen 2/WMF MFT stack; CPU software decode is active).
 
 ## Wi-Fi — 6/6 complete
 
@@ -104,14 +105,14 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 ## Battery reporting — 4/4 complete
 
 - [x] Raw physical sensor acquisition demonstrated.
-- [x] Installed Windows battery-class frontend (`OpenBattery` + `OpenChargerKeeper` v28).
+- [x] Installed Windows battery-class frontend (`OpenBattery` + `OpenChargerKeeper` v34).
 - [x] Validated pack/percentage/rate semantics (dual ZY0602 gauges, SOC/voltage/current/temps).
-- [x] Sustained normal-Windows lifecycle (default on boot, `gauge_fail=0`).
+- [x] Sustained normal-Windows lifecycle (default on boot, `gauge_fail=0`, `glink_fault=0`, SMP2P `SMEM 429`/`443` live).
 
 ## Charging — 3/4 complete
 
 - [x] Bounded WinPE tests measured charging current.
-- [x] Sustained normal-Windows charging (`OpenChargerKeeper` v28 `CHARGING`, `safety_trips=0`).
+- [x] Sustained normal-Windows charging (`OpenChargerKeeper` v34 `CHARGING`, `safety_trips=0`).
 - [ ] Reliable USB-C/source negotiation.
 - [x] Complete safety/thermal/full-charge policy.
 
@@ -129,17 +130,17 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 - [x] Speaker playback (all 3 TFA9873 B0 amps in-phase over 4-slot 6.144 MHz TDM, adaptive boost, `1.50%` THD).
 - [ ] Microphone capture.
 
-## Bluetooth — 1/3 complete
+## Bluetooth — 2/3 complete
 
-- [x] Windows radio integration (`OpenBtTransport.sys` v1.0.0.5 BTHX lower filter, WCN7850 BT 5.3 + all 5 Windows BT enumerators `OK` default on boot).
-- [ ] Pairing.
-- [ ] Actual peripheral traffic.
+- [x] Windows radio integration (`OpenBtTransport.sys` v1.0.0.10 BTHX lower filter, WCN7850 BT 5.3 + patched NVM + MAC `22:4F:78:50:11:01` + H4 ACL framing + Qualcomm IBS wake-ack, all 5 Windows BT enumerators `OK` default on boot).
+- [x] Live BLE & Classic device discovery (cold-boot verified discovering 26 real BLE devices alongside active Wi-Fi 6E).
+- [ ] Pairing & audio/HID peripheral traffic qualification.
 
-## Motion / light / proximity sensors — 2/3 complete
+## Motion / light / proximity sensors — 1/3 complete
 
-- [x] Windows sensor integration (`OpenAccelHid` VHF 3D Accelerometer Sensor, default on boot).
-- [x] Validated readings (`AutoRotation` screen orientation enabled and working).
-- [ ] Orientation/automatic-policy integration (ambient light and proximity sensors pending).
+- [x] Windows display rotation & tablet orientation stack (`topazgpu_opt2_v8.sys` WDDM 1.3 `0°`/`90°`/`180°`/`270°` @ 120 Hz zero-copy + `ConvertibleSlateMode = 1` + `OpenAccelHid` VHF 3D Accelerometer Sensor driver).
+- [ ] Live ADSP IMU telemetry (`OpenChargerKeeper` v34 brings up `SMEM 429`/`443` SMP2P handshake and `sensors_pd` `QMI_TEST` + all 2,792 `apps_std` registry reads, but `SNS_CLIENT_SVC (400)` remains gated inside ADSP after `sns_registry_init()`, even with `dae.use_sdc=2` + `sns_sim_config.enabled=1`).
+- [ ] Ambient light, proximity, and automatic sensor-driven rotation.
 
 ## Cameras — 0/3 complete
 

@@ -18,7 +18,7 @@
 #define CK_AUD_BUF     1536u
 #define CK_AUD_QSLOTS  8u
 #define CK_FRPC_CID     4u
-#define CK_FRPC_INTENTS 4u
+#define CK_FRPC_INTENTS 24u
 #define CK_FRPC_BUF     256u
 #define CK_MAX_CHANS   16u
 
@@ -103,6 +103,8 @@ typedef struct {
     uint64_t LastRspCtx;
     int32_t  LastRspRetval;
     uint8_t  LastRspRaw[64];
+    uint32_t RxIntentCount, RxDoneCount, IntentReqAckCount, IntentReqAckLast;
+    uint64_t IntentReqSinceUs;
     CK_REMOTE_INTENT Remote[CK_FRPC_INTENTS];
     struct {
         uint32_t Id, State, Used, Remaining;

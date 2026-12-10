@@ -27,6 +27,31 @@
 #define IOCTL_CK_SMMU_ADSP  0x0022E038u /* METHOD_BUFFERED, FILE_READ_ACCESS|FILE_WRITE_ACCESS */
 #define IOCTL_CK_AUDIO_SUBMIT 0x0022E040u
 #define IOCTL_CK_HYP_ASSIGN 0x0022E03Cu /* METHOD_BUFFERED, FILE_READ_ACCESS|FILE_WRITE_ACCESS */
+#define IOCTL_CK_SMEM_DIAG  0x00226044u /* METHOD_BUFFERED, FILE_READ_ACCESS */
+#define IOCTL_CK_SMP2P_SET  0x0022A048u /* METHOD_BUFFERED, FILE_WRITE_ACCESS */
+
+typedef struct {
+    uint32_t Id, DataOff, Bytes;
+} CK_SMEM_ITEM_INFO;
+
+typedef struct {
+    uint32_t Size;
+    uint32_t FreeUncached;
+    uint32_t FreeCached;
+    uint32_t ItemCount;
+    CK_SMEM_ITEM_INFO Items[48];
+    uint32_t Smp2pInLen;   /* SMEM 443 (ADSP->APSS) */
+    uint8_t  Smp2pIn[360];
+    uint32_t Smp2pOutLen;  /* SMEM 429 (APSS->ADSP) */
+    uint8_t  Smp2pOut[360];
+} CK_SMEM_DIAG_RSP;
+
+typedef struct {
+    uint32_t MasterKernelVal; /* entries[0] "master-kernel" */
+    uint32_t SleepStateVal;   /* entries[1] "sleepstate" (bit 12 = 0x1000 APSS awake) */
+    uint32_t Flags;           /* SMP2P header flags */
+    uint32_t RingDoorbell;    /* non-zero: write 0x30002u to IPCC doorbell */
+} CK_SMP2P_SET_REQ;
 
 typedef struct {
     uint32_t DestVmid1; /* e.g. 0x16 (LPASS/ADSP) */

@@ -540,6 +540,22 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
                 fout->BufSize       = Owner->FrpcBufSize;
                 fout->TxPending     = fr->TxPending;
                 RtlCopyMemory(fout->LastRspRaw, fr->LastRspRaw, sizeof(fout->LastRspRaw));
+                {
+                    uint32_t freeCnt = 0, inUseCnt = 0;
+                    for(uint32_t i=0;i<CK_FRPC_INTENTS;i++){
+                        if(fr->Remote[i].State == 1) freeCnt++;
+                        else if(fr->Remote[i].State == 2) inUseCnt++;
+                    }
+                    uint32_t *dbg = (uint32_t*)(fout->LastRspRaw + 32);
+                    dbg[0] = fr->RemoteCid;
+                    dbg[1] = fr->IntentReqPending;
+                    dbg[2] = freeCnt;
+                    dbg[3] = inUseCnt;
+                    dbg[4] = fr->CurrentOffers;
+                    dbg[5] = fr->RxIntentCount;
+                    dbg[6] = fr->RxDoneCount;
+                    dbg[7] = (fr->IntentReqAckCount << 16) | (fr->IntentReqAckLast & 0xFFFFu);
+                }
                 info = sizeof(*fout);
             }
         } else {
@@ -547,7 +563,16 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
         }
         goto done;
     } else if(code == IOCTL_CK_FRPC_SEND){
-        if(Owner && Owner->FrpcBuf && inBytes >= 40u){
+        if(Owner && inBytes == 4u){
+            PVOID inBuf = NULL;
+            status = WdfRequestRetrieveInputBuffer(request, 4u, &inBuf, NULL);
+            if(NT_SUCCESS(status) && inBuf && *(const uint32_t*)inBuf == 0xFFFFFFFFu){
+                Owner->Glink.Frpc.TxPending = 0u;
+                Owner->Glink.Frpc.IntentReqPending = 0u;
+            } else if(NT_SUCCESS(status)){
+                status = STATUS_INVALID_PARAMETER;
+            }
+        } else if(Owner && Owner->FrpcBuf && inBytes >= 40u){
             PVOID inBuf = NULL;
             status = WdfRequestRetrieveInputBuffer(request, inBytes, &inBuf, NULL);
             if(NT_SUCCESS(status) && inBuf){
@@ -1168,6 +1193,123 @@ VOID CkControl(WDFQUEUE queue, WDFREQUEST request, size_t outBytes, size_t inByt
             }
         } else {
             status = STATUS_BUFFER_TOO_SMALL;
+        }
+        goto done;
+    } else if(code == IOCTL_CK_SMEM_DIAG){
+        if(Owner && Owner->Part && outBytes >= sizeof(CK_SMEM_DIAG_RSP)){
+            CK_SMEM_DIAG_RSP *rsp = NULL;
+            status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rsp), (PVOID*)&rsp, NULL);
+            if(NT_SUCCESS(status) && rsp){
+                const uint8_t *b = (const uint8_t*)Owner->Part;
+                RtlZeroMemory(rsp, sizeof(*rsp));
+                rsp->Size = sizeof(*rsp);
+                KeMemoryBarrier();
+                uint32_t free_u = G158U32(b + 12);
+                uint32_t free_c = G158U32(b + 16);
+                rsp->FreeUncached = free_u;
+                rsp->FreeCached   = free_c;
+                uint32_t at = 32u;
+                while(at < free_u && at + 16u <= 0x60000u && G158U16(b + at) == 0xA5A5u){
+                    uint32_t id = G158U16(b + at + 2);
+                    uint32_t sz = G158U32(b + at + 4);
+                    uint32_t pad = G158U16(b + at + 8);
+                    uint32_t hpad = G158U16(b + at + 10);
+                    uint32_t data = at + 16u + hpad;
+                    uint32_t bytes = (sz > pad) ? (sz - pad) : 0u;
+                    if(!sz || data + sz > 0x60000u) break;
+                    if(rsp->ItemCount < 48u){
+                        rsp->Items[rsp->ItemCount].Id      = id;
+                        rsp->Items[rsp->ItemCount].DataOff = data;
+                        rsp->Items[rsp->ItemCount].Bytes   = bytes;
+                    }
+                    rsp->ItemCount++;
+                    if(id == 443u){
+                        uint32_t cp = (bytes > sizeof(rsp->Smp2pIn)) ? (uint32_t)sizeof(rsp->Smp2pIn) : bytes;
+                        for(uint32_t k = 0; k < cp; k++) rsp->Smp2pIn[k] = ((volatile const uint8_t*)(b + data))[k];
+                        rsp->Smp2pInLen = bytes;
+                    } else if(id == 429u){
+                        uint32_t cp = (bytes > sizeof(rsp->Smp2pOut)) ? (uint32_t)sizeof(rsp->Smp2pOut) : bytes;
+                        for(uint32_t k = 0; k < cp; k++) rsp->Smp2pOut[k] = ((volatile const uint8_t*)(b + data))[k];
+                        rsp->Smp2pOutLen = bytes;
+                    }
+                    at = data + sz;
+                }
+                info = sizeof(*rsp);
+            }
+        } else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        goto done;
+    } else if(code == IOCTL_CK_SMP2P_SET){
+        if(Owner && Owner->Part && Owner->Doorbell && inBytes >= sizeof(CK_SMP2P_SET_REQ)){
+            CK_SMP2P_SET_REQ *req = NULL;
+            status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID*)&req, NULL);
+            if(NT_SUCCESS(status) && req){
+                uint8_t *b = (uint8_t*)Owner->Part;
+                KeMemoryBarrier();
+                uint32_t free_u = G158U32(b + 12);
+                uint32_t free_c = G158U32(b + 16);
+                uint32_t at = 32u, off429 = 0u;
+                while(at < free_u && at + 16u <= 0x60000u && G158U16(b + at) == 0xA5A5u){
+                    uint32_t id = G158U16(b + at + 2);
+                    uint32_t sz = G158U32(b + at + 4);
+                    uint32_t hpad = G158U16(b + at + 10);
+                    uint32_t data = at + 16u + hpad;
+                    if(!sz || data + sz > 0x60000u) break;
+                    if(id == 429u){ off429 = data; break; }
+                    at = data + sz;
+                }
+                if(!off429 && at == free_u && free_u + 360u <= free_c && free_c <= 0x60000u){
+                    /* Allocate SMEM 429 (APSS->ADSP outbound SMP2P, 340B payload, 344B aligned, pad=4) */
+                    volatile uint8_t *hdr = (volatile uint8_t*)(b + free_u);
+                    for(uint32_t k = 0; k < 360u; k++) hdr[k] = 0u;
+                    hdr[0] = 0xA5u; hdr[1] = 0xA5u;
+                    hdr[2] = (uint8_t)(429u & 0xFFu); hdr[3] = (uint8_t)(429u >> 8);
+                    *(volatile uint32_t*)(hdr + 4) = 344u;
+                    *(volatile uint16_t*)(hdr + 8) = 4u;
+                    *(volatile uint16_t*)(hdr + 10) = 0u;
+                    *(volatile uint32_t*)(hdr + 12) = 0u;
+                    volatile uint8_t *it = hdr + 16u;
+                    *(volatile uint32_t*)(it + 0)  = 0x504D5324u; /* "$SMP" */
+                    *(volatile uint16_t*)(it + 8)  = 0u;  /* local_pid = APPS */
+                    *(volatile uint16_t*)(it + 10) = 2u;  /* remote_pid = ADSP */
+                    *(volatile uint16_t*)(it + 12) = 16u; /* total_entries */
+                    *(volatile uint16_t*)(it + 14) = 0u;  /* valid_entries (published after negotiation kick) */
+                    *(volatile uint32_t*)(it + 16) = req->Flags;
+                    KeMemoryBarrier();
+                    *(volatile uint32_t*)(it + 4)  = 1u | (1u << 8); /* version=1, features=SSR_ACK(1) */
+                    KeMemoryBarrier();
+                    *(volatile uint32_t*)(b + 12) = free_u + 360u;
+                    KeMemoryBarrier();
+                    *Owner->Doorbell = 0x30002u; /* Initial negotiation kick */
+                    KeStallExecutionProcessor(2000);
+                    const char *n0 = "master-kernel";
+                    for(uint32_t k = 0; n0[k]; k++) it[20u + k] = (uint8_t)n0[k];
+                    *(volatile uint32_t*)(it + 36u) = req->MasterKernelVal;
+                    const char *n1 = "sleepstate";
+                    for(uint32_t k = 0; n1[k]; k++) it[40u + k] = (uint8_t)n1[k];
+                    *(volatile uint32_t*)(it + 56u) = req->SleepStateVal;
+                    KeMemoryBarrier();
+                    *(volatile uint16_t*)(it + 14) = 2u; /* publish both entries */
+                    KeMemoryBarrier();
+                    off429 = free_u + 16u;
+                } else if(off429){
+                    volatile uint8_t *it = (volatile uint8_t*)(b + off429);
+                    *(volatile uint32_t*)(it + 16) = req->Flags;
+                    *(volatile uint32_t*)(it + 36u) = req->MasterKernelVal;
+                    *(volatile uint32_t*)(it + 56u) = req->SleepStateVal;
+                    KeMemoryBarrier();
+                } else {
+                    status = STATUS_INSUFFICIENT_RESOURCES;
+                }
+                if(NT_SUCCESS(status) && req->RingDoorbell){
+                    KeMemoryBarrier();
+                    *Owner->Doorbell = 0x30002u; /* IPCC_CLIENT_LPASS(3) | IPCC_MPROC_SIGNAL_SMP2P(2) */
+                    KeMemoryBarrier();
+                }
+            }
+        } else {
+            status = STATUS_INVALID_PARAMETER;
         }
         goto done;
     } else if(code != IOCTL_CK_STATUS){

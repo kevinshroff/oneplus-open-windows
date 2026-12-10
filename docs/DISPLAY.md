@@ -75,6 +75,16 @@ lowest DDR) and nothing changed it afterwards. The bridge (`a740_wddm_bridge.c`)
   and the efficiency cluster at >= 1.0 GHz. Idle behaviour is unchanged (all clusters at their lowest step).
   Registry `Parameters\UiBoost=0` turns it off; `cpugov.log` reports `ui-boost samples`.
 
+## Step 6 - WDDM 1.3 Display Rotation (`0°`/`90°`/`180°`/`270°` @ 120 Hz zero-copy, `topazgpu_opt2_v8.sys`)
+
+Full WDDM 1.3 display rotation is live-verified across all four orientations at both 60 Hz and 120 Hz:
+
+* **`DispEnumCofuncModality` (`disp.c`):** Exposes `D3DDDIFMT_A8R8G8B8` + `D3DDDIFMT_X8R8G8B8` source modes (`2440×2268`), `ScalingSupport.{Identity,Centered} = 1`, and `RotationSupport.{Identity,Rotate90,Rotate180,Rotate270,Offset0} = 1`. Windows cleanly enumerates all 8 modes (`2440×2268` at `0°`/`180°` and `2268×2440` at `90°`/`270°`, at both `60 Hz` and `120 Hz`).
+* **`DispQueryVidPnHwCap` & `TgDescribeAllocation` (`disp.c`, `ddi.c`):** Sets `D3DKMDT_VIDPN_HW_CAPABILITY::DriverRotation = 1` (so DWM pre-rotates its `2440×2268` swapchain directly on the Adreno 740 GPU) and returns `DispRotationD3d()` for primaries in `TgDescribeAllocation` (preventing swapchain mismatch rebuild loops during rotation, identical to the earlier `DispRefreshHz()` fix).
+* **Zero-copy 120 Hz direct scanout at all four angles + CB4 LRU eviction (`disp.c`):** Because DWM pre-rotates its `2440×2268` BOs on GPU, `DirectSelect` keeps MDP VIG0/VIG1 scanning directly through CB4 at 120 Hz for `0°`, `90°`, `180°`, and `270°`. `DispAllocCreated` restricts CB4 mapping strictly to `TOPAZGPU_ALLOC_F_PRIMARY` allocations and adds LRU slot eviction (reusing existing L3 page tables so `g_PtN` stays capped at `194 <= 224` across unbounded rotations).
+* **Copy-path race fix & 4-core tiled rotation fallback (`disp.c`, `ddi.c`):** Guarded `AllocMapAperture` / `AllocUnmapAperture` and `DispCommitVidPn` with `g_ScanLock` (fixing a `0x50` `PAGE_FAULT_IN_NONPAGED_AREA` race when VidMM unmaps a transitional `bo=0` primary during mode switches) and implemented 4-core `16×16` cache-tiled rotation in `CopyRows` / `CopyRectToFb` for non-DWM surfaces.
+* **Live silicon proof (`topazgpu_opt2_v8.sys`):** Verified 4-corner BO pixel rotation at `0°`/`90°`/`180°`/`270°` and ran 8 consecutive rotations (`90°→180°→270°→0°` × 2) with `DISP_CHANGE_SUCCESSFUL`, `active=1` zero-copy 120 Hz MDP scanout on every angle, `cb4 fsr 00000400` (0 SMMU faults), `pt` capped at `194`, and zero DWM restarts.
+
 ## Still to do
 
 * Step 4: 120 Hz - **works, opt-in** (`C:\topaz\panel.120hz`; then pick 120 Hz in Settings > Display >
