@@ -19,12 +19,14 @@
 #include "topazgpu_escape.h"
 
 #define FD_WDDM_BASE   0x7000
-#define FD_WDDM_MAX    16
+#define FD_WDDM_MAX    256
 
 static struct {
    fd_wddm_escape_fn escape;
    void *ctx;
    int refs;
+   int in_flight;
+   int closing;
 } fds[FD_WDDM_MAX];
 
 /* DWM creates/destroys D3D devices from several threads */
@@ -39,10 +41,12 @@ fd_wddm_open(fd_wddm_escape_fn escape, void *ctx)
    int ret = -1;
    AcquireSRWLockExclusive(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs == 0) {
+      if (fds[i].refs == 0 && !fds[i].closing && fds[i].in_flight == 0) {
          fds[i].escape = escape;
          fds[i].ctx = ctx;
          fds[i].refs = 1;
+         fds[i].in_flight = 0;
+         fds[i].closing = 0;
          ret = FD_WDDM_BASE + i;
          break;
       }
@@ -55,31 +59,49 @@ void
 fd_wddm_detach(void *ctx)
 {
    AcquireSRWLockExclusive(&fds_lock);
-   for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs > 0 && fds[i].ctx == ctx) {
-         fds[i].refs = 0;
-         fds[i].escape = NULL;
-         fds[i].ctx = NULL;
+   for (;;) {
+      int busy = 0;
+      for (int i = 0; i < FD_WDDM_MAX; i++) {
+         if ((fds[i].refs > 0 || fds[i].closing) && fds[i].ctx == ctx) {
+            fds[i].refs = 0;
+            fds[i].closing = 1;
+            if (fds[i].in_flight > 0) {
+               busy = 1;
+            } else {
+               fds[i].escape = NULL;
+               fds[i].ctx = NULL;
+               fds[i].closing = 0;
+            }
+         }
       }
+      if (!busy)
+         break;
+      ReleaseSRWLockExclusive(&fds_lock);
+      Sleep(0);
+      AcquireSRWLockExclusive(&fds_lock);
    }
    ReleaseSRWLockExclusive(&fds_lock);
-}
-
-static int
-slot(int fd)
-{
-   int i = fd - FD_WDDM_BASE;
-   return (i >= 0 && i < FD_WDDM_MAX && fds[i].refs > 0) ? i : -1;
 }
 
 int
 fd_wddm_close(int fd)
 {
-   int i = slot(fd);
-   if (i < 0)
+   int i = fd - FD_WDDM_BASE;
+   if (i < 0 || i >= FD_WDDM_MAX)
       return _close(fd);
-   if (--fds[i].refs == 0)
+   AcquireSRWLockExclusive(&fds_lock);
+   if (fds[i].refs > 0 && --fds[i].refs == 0) {
+      fds[i].closing = 1;
+      while (fds[i].in_flight > 0) {
+         ReleaseSRWLockExclusive(&fds_lock);
+         Sleep(0);
+         AcquireSRWLockExclusive(&fds_lock);
+      }
       fds[i].escape = NULL;
+      fds[i].ctx = NULL;
+      fds[i].closing = 0;
+   }
+   ReleaseSRWLockExclusive(&fds_lock);
    return 0;
 }
 
@@ -170,27 +192,37 @@ esc(int fd, unsigned nr, void *data, unsigned size)
    esc_stats(nr);
    if (esc_log > 0 && nr == DRM_COMMAND_BASE + DRM_MSM_GEM_NEW)
       esc_stats_new(data);
-   int i = slot(fd), ret;
-   fd_wddm_escape_fn fn;
-   void *ctx;
+   int i = fd - FD_WDDM_BASE, ret;
+   fd_wddm_escape_fn fn = NULL;
+   void *ctx = NULL;
 
-   if (i < 0 || size > TOPAZGPU_ESC_MAX_DATA)
+   if (i < 0 || i >= FD_WDDM_MAX || size > TOPAZGPU_ESC_MAX_DATA)
       return -EINVAL;
-   AcquireSRWLockShared(&fds_lock);
-   fn = fds[i].escape;
-   ctx = fds[i].ctx;
-   ReleaseSRWLockShared(&fds_lock);
+   AcquireSRWLockExclusive(&fds_lock);
+   if (fds[i].refs > 0 && !fds[i].closing && fds[i].escape) {
+      fn = fds[i].escape;
+      ctx = fds[i].ctx;
+      fds[i].in_flight++;
+   }
+   ReleaseSRWLockExclusive(&fds_lock);
    if (!fn)
       return -EBADF;
    e = calloc(1, sizeof(*e));
-   if (!e)
+   if (!e) {
+      AcquireSRWLockExclusive(&fds_lock);
+      fds[i].in_flight--;
+      ReleaseSRWLockExclusive(&fds_lock);
       return -ENOMEM;
+   }
    e->magic = TOPAZGPU_ESC_MAGIC;
    e->nr = nr;
    e->size = size;
    if (size)
       memcpy(e->data, data, size);
    ret = fn(ctx, e, sizeof(*e));
+   AcquireSRWLockExclusive(&fds_lock);
+   fds[i].in_flight--;
+   ReleaseSRWLockExclusive(&fds_lock);
    if (ret == 0) {
       ret = e->ret;
       if (size)
@@ -298,12 +330,30 @@ int
 munmap(void *addr, size_t length)
 {
    struct topazgpu_mmap m = { 0, length, (unsigned long long)(uintptr_t)addr };
-   /* the mapping belongs to whichever device made it: try every open one */
+   int active[FD_WDDM_MAX];
+   int n = 0;
+   /* Snapshot currently open devices under fds_lock so we never touch a closed/freed device */
+   AcquireSRWLockExclusive(&fds_lock);
    for (int i = 0; i < FD_WDDM_MAX; i++) {
-      if (fds[i].refs > 0 && esc(FD_WDDM_BASE + i, TOPAZGPU_NR_MUNMAP, &m, sizeof(m)) == 0)
+      if (fds[i].refs > 0 && !fds[i].closing && fds[i].escape)
+         active[n++] = FD_WDDM_BASE + i;
+   }
+   ReleaseSRWLockExclusive(&fds_lock);
+   for (int k = 0; k < n; k++) {
+      if (esc(active[k], TOPAZGPU_NR_MUNMAP, &m, sizeof(m)) == 0)
          return 0;
    }
    return -1;
+}
+
+int
+fd_wddm_munmap(int fd, void *addr, size_t length)
+{
+   struct topazgpu_mmap m = { 0, length, (unsigned long long)(uintptr_t)addr };
+   if (fd >= FD_WDDM_BASE && fd < FD_WDDM_BASE + FD_WDDM_MAX &&
+       esc(fd, TOPAZGPU_NR_MUNMAP, &m, sizeof(m)) == 0)
+      return 0;
+   return munmap(addr, length);
 }
 
 /* ---- POSIX bits freedreno needs on Windows (see include/) ---- */

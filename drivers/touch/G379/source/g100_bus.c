@@ -34,8 +34,8 @@ int G100BusAcquire(ULONG *held,int (*available)(void *),void *context)
 }
 void G100BusRelease(ULONG *held,int uncertain)
 {
- if(!held||!*held){InterlockedExchange(&Poisoned,1);return;}
- if(uncertain)InterlockedExchange(&Poisoned,1);
+ if(!held||!*held)return;
+ if(uncertain)InterlockedIncrement64(&Timeouts);
  *held=0;InterlockedDecrement(&Owners);InterlockedIncrement64(&Releases);
  KeReleaseMutex(&BusMutex,FALSE);
 }

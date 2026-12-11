@@ -72,8 +72,30 @@ static PKEVENT g_UiEv;
 static HANDLE g_UiEvH;
 static PEX_TIMER g_Tick;
 static KEVENT g_TickEv;
+static volatile LONG g_DisplayOff;
+static PVOID g_PowerReg;
+static const GUID g_GuidConsoleDisplayState =
+    { 0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u } };
 static const ULONG g_BoostKhz[NDOM] = { 1300000, 2200000, 2400000 };
 static ULONG64 g_BoostTicks;
+
+static NTSTATUS DisplayStateCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(SettingGuid); UNREFERENCED_PARAMETER(Context);
+    if (Value && ValueLength >= sizeof(ULONG)) {
+        ULONG st = *(PULONG)Value; /* 0 = off, 1 = on, 2 = dim */
+        LONG off = (st == 0u) ? 1 : 0;
+        LONG prev = InterlockedExchange(&g_DisplayOff, off);
+        if (off && !prev) {
+            if (g_Tick) ExCancelTimer(g_Tick, NULL);
+            KeSetEvent(&g_TickEv, IO_NO_INCREMENT, FALSE); /* wake once to drop CPUs to min OPP */
+        } else if (!off && prev) {
+            if (g_Tick) ExSetTimer(g_Tick, -10000LL * g_PeriodMs, 10000LL * g_PeriodMs, NULL);
+            KeSetEvent(&g_TickEv, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    return STATUS_SUCCESS;
+}
 
 static VOID TickCb(PEX_TIMER Timer, PVOID Ctx)
 {
@@ -201,6 +223,14 @@ static VOID GovThread(PVOID Ctx)
         } else if (KeWaitForSingleObject(&g_Stop, Executive, KernelMode, FALSE, &dt) == STATUS_SUCCESS) {
             break;
         }
+        if (InterlockedCompareExchange(&g_DisplayOff, 0, 0) != 0) {
+            /* Display off / Modern Standby: park all 3 clusters at min OPP and sleep with zero timer wakeups */
+            for (k = 0; k < NDOM; k++) {
+                if (g_Dom[k].Regs) { g_Dom[k].DownVotes = 0; SetIdx(&g_Dom[k], 0); }
+            }
+            boostLeft = 0; uiStreak = 0;
+            continue;
+        }
         if (!NT_SUCCESS(ZwQuerySystemInformation(SystemProcessorPerformanceInformation, cur, sizeof(cur), &ret)))
             continue;
         /* TSENS0 0x0C263000 is TrustZone/XPU-protected on SM8550 (SEA 0x124) — never read from HLOS */
@@ -254,7 +284,8 @@ static VOID Unload(PDRIVER_OBJECT DriverObject)
 {
     ULONG k;
     UNREFERENCED_PARAMETER(DriverObject);
-    if (g_Tick) { ExDeleteTimer(g_Tick, TRUE, FALSE, NULL); g_Tick = NULL; }
+    if (g_PowerReg) { PoUnregisterPowerSettingCallback(g_PowerReg); g_PowerReg = NULL; }
+    if (g_Tick) { ExDeleteTimer(g_Tick, TRUE, TRUE, NULL); g_Tick = NULL; }
     if (g_Thread) {
         KeSetEvent(&g_Stop, IO_NO_INCREMENT, FALSE);
         KeWaitForSingleObject(g_Thread, Executive, KernelMode, FALSE, NULL);
@@ -328,16 +359,18 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     }
     g_Tick = ExAllocateTimer(TickCb, NULL, EX_TIMER_HIGH_RESOLUTION);
     if (g_Tick) ExSetTimer(g_Tick, -10000LL * g_PeriodMs, 10000LL * g_PeriodMs, NULL);
+    (void)PoRegisterPowerSettingCallback(NULL, &g_GuidConsoleDisplayState, DisplayStateCb, NULL, &g_PowerReg);
     st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, GovThread, NULL);
     if (!NT_SUCCESS(st)) goto fail;
     ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&g_Thread, NULL);
     ZwClose(th);
     DriverObject->DriverUnload = Unload;
-    Log("governor v3.2 running, period %u ms (%s tick), ui boost %s (gated >=2 ticks), thermal cap %s\n",
+    Log("governor v3.3 running, period %u ms (%s tick, standby pause), ui boost %s (gated >=2 ticks), thermal cap %s\n",
         g_PeriodMs, g_Tick ? "high-res" : "kernel-wait", g_UiEv ? "on" : "off", g_Tsens0 ? "on" : "off");
     return STATUS_SUCCESS;
 fail:
-    if (g_Tick) { ExDeleteTimer(g_Tick, TRUE, FALSE, NULL); g_Tick = NULL; }
+    if (g_PowerReg) { PoUnregisterPowerSettingCallback(g_PowerReg); g_PowerReg = NULL; }
+    if (g_Tick) { ExDeleteTimer(g_Tick, TRUE, TRUE, NULL); g_Tick = NULL; }
     if (g_Tsens0) { MmUnmapIoSpace((PVOID)g_Tsens0, 0x1000); g_Tsens0 = NULL; }
     if (g_UiEvH) { ZwClose(g_UiEvH); g_UiEvH = NULL; }
     for (k = 0; k < NDOM; k++) if (g_Dom[k].Regs) MmUnmapIoSpace((PVOID)g_Dom[k].Regs, 0x1000);

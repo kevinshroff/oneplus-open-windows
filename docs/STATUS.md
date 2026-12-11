@@ -62,7 +62,7 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 - [x] Physical power-button display-off test.
 - [x] Physical second-press wake test (`CsExitReason=0x1 Power Button` verified in `powercfg /sleepstudy`).
 
-## GPU / WDDM & Video — 9/10 complete
+## GPU / WDDM & Video — 10/10 complete
 
 - [x] Kernel resource/ownership foundations.
 - [x] GMU firmware and HFI acknowledgements.
@@ -72,8 +72,8 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 - [x] Repeatable submission, interrupts and completion.
 - [x] A740 WDDM memory/scheduling/DDI integration (`topazgpu_v12.sys`).
 - [x] Hardware-backed userspace graphics integration (Mesa Turnip Vulkan 1.3 + Mesa Zink OpenGL 4.6 + DXVK 3.1.1 D3D11).
-- [x] Accelerated DWM desktop presentation + WDDM 1.3 0°/90°/180°/270° rotation (`topazgpu_opt2_v8.sys` + `ogpu_d3d10.dll`).
-- [ ] Hardware video decode/encode (Qualcomm Iris VPU30 `0x0AA00000` blocked on missing signed `vpu30_4v.mbn` firmware + TZ SCM PAS/HFI Gen 2/WMF MFT stack; CPU software decode is active).
+- [x] Accelerated DWM desktop presentation + WDDM 1.3 0°/90°/180°/270° rotation + Chrome DirectComposition hardware acceleration (`topazgpu_opt2_v8.sys` + WDDM 1.3 / D3D11.1 `ogpu_d3d10.dll` with 2x/4x MSAA, ANGLE D3D11 WebGL2, and GPU sandbox ON).
+- [x] Hardware video decode/encode (`drivers/video/OpenVpu/`: Qualcomm Iris VPU30 `0x0AA00000`, `OpenVpu.sys` + `OpenVpuMft.dll` WMF Async Hardware MFT; 59.3 ms boot on `CB12`/`PLL0 720 MHz`, 720p H.264 195.7 fps / HEVC 205.9 fps / 1080p H.264 95.9 fps encode + decode roundtrip `30/30 PASS` at 61.9–63.5 dB PSNR-Y, and WMF MFT `10/10` HEVC + `5/5` H.264 PASS at 82–92 dB PSNR-Y).
 
 ## Wi-Fi — 6/6 complete
 
@@ -119,9 +119,9 @@ These counts describe the checklists below, not elapsed effort or a compatibilit
 ## Power management — 4/5 complete
 
 - [x] Working awake profile for development.
-- [x] System suspend/resume (Modern Standby S0ix `Standby (S0 Low Power Idle) Network Connected` + `OpenPowerLpi.aml`).
+- [x] System suspend/resume (Modern Standby S0ix `Standby (S0 Low Power Idle) Network Connected` + `OpenPowerLpi.aml`; `bcdedit /debug off` eliminates `WifiCx` `brk #0xF000` sleep freeze, `OpenCpuGov` v3.3 + `OpenVpu` `GUID_CONSOLE_DISPLAY_STATE` standby power-off).
 - [x] Display/power-button lifecycle.
-- [x] Idle clock and rail policies (`OpenCpuGov` v3.2 EPSS scaling + Adreno 740 HFI DCVS).
+- [x] Idle clock and rail policies (`OpenCpuGov` v3.3 EPSS scaling + Adreno 740 HFI DCVS).
 - [ ] Thermal/performance policies.
 
 ## Audio — 2/3 complete

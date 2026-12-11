@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * OpenBtTransport.sys v1.0.0.10 — Windows 11 ARM64 Bluetooth Extensible Transport (BTHX) Lower Filter
+ * OpenBtTransport.sys v1.0.0.11 — Windows 11 ARM64 Bluetooth Extensible Transport (BTHX) Lower Filter
  * for OnePlus Open (Qualcomm SM8550 QUPv3 Wrap2 SE6 / SE14 0x00898000 + WCN7850 v2.0).
  *
  * Sits directly below inbox BthMini.sys / BthPort.sys on ACPI\QCOM0B14:
@@ -51,12 +51,23 @@ typedef struct _RX_PKT {
 
 typedef struct _BT_DEV_EXT {
     PDEVICE_OBJECT LowerDev;
+    PDEVICE_OBJECT SelfDev;
     volatile ULONG *SeBase;
     BOOLEAN        HwReady;
     volatile LONG  StopWorker;
+    volatile LONG  PowerPaused;
     HANDLE         ThreadHandle;
     PETHREAD       ThreadObj;
+    HANDLE         TxThreadHandle;
+    PETHREAD       TxThreadObj;
     KMUTEX         TxLock;
+
+    KSPIN_LOCK     TxQueueLock;
+    LIST_ENTRY     PendingTxIrps;
+    KEVENT         TxEvent;
+
+    PIO_WORKITEM   PowerWorkItem;
+    volatile LONG  PowerWorkQueued;
 
     KSPIN_LOCK     RxLock;
     LIST_ENTRY     PendingEvtIrps;
@@ -80,7 +91,7 @@ static ULONGLONG NowUs(void) {
     __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(freq));
     if (freq == 0) freq = 19200000ULL;
     __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(cnt));
-    return (cnt * 1000000ULL) / freq;
+    return (cnt / freq) * 1000000ULL + ((cnt % freq) * 1000000ULL) / freq;
 }
 
 static ULONG RelMs(void) {
@@ -311,9 +322,17 @@ static ULONG WaitHciEvent(volatile ULONG *s, UCHAR *buf, ULONG maxLen, ULONG tim
     if (!s || !buf || maxLen < 4u) return 0;
     UCHAR skipped[16]; ULONG sk = 0;
     ULONG aclSkipped = 0;
+    ULONGLONG deadline = NowUs() + (ULONGLONG)timeoutMs * 1000ULL;
     for (ULONG tries = 0; tries < 256u; tries++) {
+        ULONGLONG now = NowUs();
+        if (now >= deadline) {
+            if (sk > 0) LogBytes("RX_SKIPPED_TMO", skipped, sk);
+            if (aclSkipped > 0) LogHex("BOOT_ACL_SKIPPED_TMO", aclSkipped, 0);
+            return 0;
+        }
+        ULONG remMs = (ULONG)((deadline - now + 999ULL) / 1000ULL);
         UCHAR b = 0;
-        if (!UartReadByteFast(s, &b, timeoutMs, NULL)) {
+        if (!UartReadByteFast(s, &b, remMs, NULL)) {
             if (sk > 0) LogBytes("RX_SKIPPED_TMO", skipped, sk);
             if (aclSkipped > 0) LogHex("BOOT_ACL_SKIPPED_TMO", aclSkipped, 0);
             return 0;
@@ -325,9 +344,13 @@ static ULONG WaitHciEvent(volatile ULONG *s, UCHAR *buf, ULONG maxLen, ULONG tim
                 !UartReadByteFast(s, &ah[2], 300, NULL) ||
                 !UartReadByteFast(s, &ah[3], 300, NULL)) return 0;
             ULONG alen = (ULONG)ah[2] | ((ULONG)ah[3] << 8);
+            if (alen > 1028u) {
+                LogHex("BOOT_BAD_ACL_LEN", ((ULONG)ah[1] << 8) | ah[0], alen);
+                return 0;
+            }
             UCHAR dummy = 0;
             for (ULONG i = 0; i < alen; i++) {
-                if (!UartReadByteFast(s, &dummy, 300, NULL)) return 0;
+                if (NowUs() >= deadline || !UartReadByteFast(s, &dummy, 200, NULL)) return 0;
             }
             aclSkipped++;
             if (aclSkipped <= 4u) {
@@ -342,7 +365,7 @@ static ULONG WaitHciEvent(volatile ULONG *s, UCHAR *buf, ULONG maxLen, ULONG tim
                 !UartReadByteFast(s, &sh[2], 300, NULL)) return 0;
             UCHAR dummy = 0;
             for (ULONG i = 0; i < sh[2]; i++) {
-                if (!UartReadByteFast(s, &dummy, 300, NULL)) return 0;
+                if (NowUs() >= deadline || !UartReadByteFast(s, &dummy, 200, NULL)) return 0;
             }
             continue;
         }
@@ -442,12 +465,16 @@ static void PatchNvmTags(UCHAR *nv, ULONG nvLen, UCHAR baudCode) {
 /* Download a QCA TLV file (rampatch or NVM) starting at offset 0 in <=243-byte chunks using
  * EDL_PATCH_TLV_REQ (0x1E). When skipNonFinalAck is TRUE (rampatch download_mode == 3),
  * only the final segment expects a Command Complete ACK; for NVM every segment is ACKed. */
-static BOOLEAN SendTlvBuffer(volatile ULONG *s, const UCHAR *fw, ULONG len, BOOLEAN skipNonFinalAck, const char *tag) {
+static BOOLEAN SendTlvBuffer(volatile ULONG *s, const UCHAR *fw, ULONG len, BOOLEAN skipNonFinalAck, const char *tag, ULONGLONG bootDeadlineUs) {
     if (!s || !fw || len < 4u) return FALSE;
     UCHAR pkt[260];
     UCHAR ev[64];
     ULONG off = 0, segs = 0, acks = 0, errs = 0;
     while (off < len) {
+        if (NowUs() >= bootDeadlineUs) {
+            LogHex("TLV_DEADLINE_EXCEEDED", segs, off);
+            return FALSE;
+        }
         ULONG chunk = len - off;
         if (chunk > QCA_MAX_TLV_SEG) chunk = QCA_MAX_TLV_SEG;
         BOOLEAN isLast = (off + chunk >= len);
@@ -610,7 +637,8 @@ static BOOLEAN BootWcn7850(PBT_DEV_EXT ext) {
     LogBytes("EDL_VER", ev, elen);
     FlushTraceFile();
 
-    /* 2. Download rampatch hmtbtfw20.tlv */
+    /* 2. Download rampatch hmtbtfw20.tlv (hard 35 s wall-clock budget prevents bootlogo hangs) */
+    ULONGLONG bootDeadlineUs = NowUs() + 35000000ULL;
     ULONG fwLen = 0;
     UCHAR *fw = ReadWholeFile(L"\\??\\C:\\OpenG81\\bt_fw\\hmtbtfw20.tlv", &fwLen);
     if (!fw || fwLen < 32u) {
@@ -622,7 +650,7 @@ static BOOLEAN BootWcn7850(PBT_DEV_EXT ext) {
     UCHAR dlMode = fw[14]; /* tlv_type_patch.download_mode: 3 = QCA_SKIP_EVT_VSE_CC */
     LogHex("FW_HDR", fwLen, dlMode);
     FlushTraceFile();
-    BOOLEAN fwOk = SendTlvBuffer(s, fw, fwLen, (dlMode == 1u || dlMode == 3u), "FW_DL_OK");
+    BOOLEAN fwOk = SendTlvBuffer(s, fw, fwLen, (dlMode == 1u || dlMode == 3u), "FW_DL_OK", bootDeadlineUs);
     ExFreePoolWithTag(fw, 'wFtB');
     if (!fwOk) {
         LogLine("OpenBtTransport: hmtbtfw20.tlv download FAILED\r\n");
@@ -675,7 +703,7 @@ static BOOLEAN BootWcn7850(PBT_DEV_EXT ext) {
 
     /* Patch Tag 17 (IBS off, 115200 baud), Tag 27 (deep sleep off), Tag 2 (valid BD_ADDR) */
     PatchNvmTags(nv, nvLen, QCA_BAUD_115200);
-    BOOLEAN nvOk = SendTlvBuffer(s, nv, nvLen, FALSE, "NV_DL_OK");
+    BOOLEAN nvOk = SendTlvBuffer(s, nv, nvLen, FALSE, "NV_DL_OK", bootDeadlineUs);
     ExFreePoolWithTag(nv, 'wFtB');
     if (!nvOk) {
         LogLine("OpenBtTransport: hmtnv20 download FAILED\r\n");
@@ -722,19 +750,22 @@ static BOOLEAN BootWcn7850(PBT_DEV_EXT ext) {
     return TRUE;
 }
 
-static void CompleteReadIrp(PIRP irp, const RX_PKT *pkt) {
+static NTSTATUS CompleteReadIrp(PIRP irp, const RX_PKT *pkt) {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
     ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
     PBTHX_HCI_READ_WRITE_CONTEXT outCtx = (PBTHX_HCI_READ_WRITE_CONTEXT)(irp->UserBuffer ? irp->UserBuffer : irp->AssociatedIrp.SystemBuffer);
     ULONG need = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + pkt->Len;
+    NTSTATUS st;
     if (!outCtx || outLen < need) {
-        irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
+        st = STATUS_BUFFER_TOO_SMALL;
+        irp->IoStatus.Status = st;
         irp->IoStatus.Information = 0;
     } else {
         outCtx->DataLen = pkt->Len;
         outCtx->Type    = pkt->Type;
         RtlCopyMemory(outCtx->Data, pkt->Data, pkt->Len);
-        irp->IoStatus.Status = STATUS_SUCCESS;
+        st = STATUS_SUCCESS;
+        irp->IoStatus.Status = st;
         irp->IoStatus.Information = need;
         ULONG hdr = (pkt->Len >= 2) ? ((ULONG)pkt->Data[0] | ((ULONG)pkt->Data[1] << 8)) : 0;
         if (pkt->Type == BTPKT_EVT && pkt->Len >= 5 && pkt->Data[0] == 0x0Eu) {
@@ -748,6 +779,123 @@ static void CompleteReadIrp(PIRP irp, const RX_PKT *pkt) {
         }
     }
     IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return st;
+}
+
+static void CancelPendingTxIrp(PDEVICE_OBJECT DevObj, PIRP Irp) {
+    PBT_DEV_EXT ext = (PBT_DEV_EXT)DevObj->DeviceExtension;
+    KIRQL oldIrql;
+    IoReleaseCancelSpinLock(Irp->CancelIrql);
+    KeAcquireSpinLock(&ext->TxQueueLock, &oldIrql);
+    RemoveEntryList(&Irp->Tail.Overlay.ListEntry);
+    KeReleaseSpinLock(&ext->TxQueueLock, oldIrql);
+    Irp->IoStatus.Status = STATUS_CANCELLED;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+}
+
+static void CancelListIrps(PKSPIN_LOCK Lock, PLIST_ENTRY ListHead) {
+    KIRQL oldIrql;
+    for (;;) {
+        PIRP irp = NULL;
+        KeAcquireSpinLock(Lock, &oldIrql);
+        while (!IsListEmpty(ListHead)) {
+            PLIST_ENTRY e = RemoveHeadList(ListHead);
+            PIRP cand = CONTAINING_RECORD(e, IRP, Tail.Overlay.ListEntry);
+            if (IoSetCancelRoutine(cand, NULL) != NULL) {
+                irp = cand;
+                break;
+            }
+            InitializeListHead(&cand->Tail.Overlay.ListEntry);
+        }
+        KeReleaseSpinLock(Lock, oldIrql);
+        if (!irp) break;
+        irp->IoStatus.Status = STATUS_CANCELLED;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+    }
+}
+
+static volatile ULONG g_LastRxMs = 0;
+static volatile ULONG g_OtherLogged = 0;
+
+static void BtTxWorker(PVOID Context) {
+    PBT_DEV_EXT ext = (PBT_DEV_EXT)Context;
+    LARGE_INTEGER dt;
+    dt.QuadPart = -500000LL; /* 50 ms */
+    while (!ext->StopWorker) {
+        KeWaitForSingleObject(&ext->TxEvent, Executive, KernelMode, FALSE, &dt);
+        for (;;) {
+            if (ext->StopWorker) break;
+            KIRQL oldIrql;
+            PIRP irp = NULL;
+            KeAcquireSpinLock(&ext->TxQueueLock, &oldIrql);
+            while (!IsListEmpty(&ext->PendingTxIrps)) {
+                PLIST_ENTRY e = RemoveHeadList(&ext->PendingTxIrps);
+                PIRP cand = CONTAINING_RECORD(e, IRP, Tail.Overlay.ListEntry);
+                if (IoSetCancelRoutine(cand, NULL) != NULL) {
+                    irp = cand;
+                    break;
+                }
+                InitializeListHead(&cand->Tail.Overlay.ListEntry);
+            }
+            KeReleaseSpinLock(&ext->TxQueueLock, oldIrql);
+            if (!irp) break;
+
+            PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+            ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
+            PVOID inBuf = sp->Parameters.DeviceIoControl.Type3InputBuffer ? sp->Parameters.DeviceIoControl.Type3InputBuffer : irp->AssociatedIrp.SystemBuffer;
+            PVOID outBuf = irp->UserBuffer ? irp->UserBuffer : irp->AssociatedIrp.SystemBuffer;
+            PBTHX_HCI_READ_WRITE_CONTEXT ctx = (PBTHX_HCI_READ_WRITE_CONTEXT)inBuf;
+            ULONG dlen = ctx ? ctx->DataLen : 0;
+
+            if (!ctx || dlen > 1030u || !ext->HwReady || !ext->SeBase || InterlockedCompareExchange(&ext->PowerPaused, 0, 0)) {
+                irp->IoStatus.Status = STATUS_INVALID_DEVICE_STATE;
+                irp->IoStatus.Information = 0;
+                IoCompleteRequest(irp, IO_NO_INCREMENT);
+                continue;
+            }
+            UCHAR *txBuf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, dlen + 1u, 'xTtB');
+            if (!txBuf) {
+                irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+                irp->IoStatus.Information = 0;
+                IoCompleteRequest(irp, IO_NO_INCREMENT);
+                continue;
+            }
+            txBuf[0] = ctx->Type;
+            if (dlen > 0) RtlCopyMemory(txBuf + 1, ctx->Data, dlen);
+
+            KeWaitForSingleObject(&ext->TxLock, Executive, KernelMode, FALSE, NULL);
+            {
+                ULONG nowMs = RelMs();
+                if (g_LastRxMs != 0 && (nowMs - g_LastRxMs) > 3000u) {
+                    LogHwSnap("TX_AFTER_IDLE", ext->SeBase);
+                }
+            }
+            BOOLEAN txOk = UartTxRaw(ext->SeBase, txBuf, dlen + 1u);
+            if (!txOk) {
+                LogHwSnap("TX_ERR_SNAP", ext->SeBase);
+                FlushTraceFile();
+            }
+            KeReleaseMutex(&ext->TxLock, FALSE);
+            ExFreePoolWithTag(txBuf, 'xTtB');
+
+            if (txOk) {
+                if (outBuf && outLen >= sizeof(ULONG)) {
+                    *(PULONG)outBuf = dlen;
+                    irp->IoStatus.Information = sizeof(ULONG);
+                } else {
+                    irp->IoStatus.Information = dlen;
+                }
+                irp->IoStatus.Status = STATUS_SUCCESS;
+            } else {
+                irp->IoStatus.Information = 0;
+                irp->IoStatus.Status = STATUS_IO_TIMEOUT;
+            }
+            IoCompleteRequest(irp, IO_NO_INCREMENT);
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static void CancelPendingReadIrp(PDEVICE_OBJECT DevObj, PIRP Irp) {
@@ -802,15 +950,16 @@ static void DeliverRxPacket(PBT_DEV_EXT ext, UCHAR type, const UCHAR *data, ULON
     }
 }
 
-static volatile ULONG g_LastRxMs = 0;
-static volatile ULONG g_OtherLogged = 0;
-
 static void BtRxWorker(PVOID Context) {
     PBT_DEV_EXT ext = (PBT_DEV_EXT)Context;
     UCHAR buf[RXQ_MAXLEN];
     ULONG flushDiv = 0;
     while (!ext->StopWorker) {
-        if (++flushDiv >= 8u) { FlushTraceFile(); flushDiv = 0; }
+        if (InterlockedCompareExchange(&ext->PowerPaused, 0, 0) != 0) {
+            SleepMs(25);
+            continue;
+        }
+        if (++flushDiv >= 100u) { FlushTraceFile(); flushDiv = 0; }
         if (!ext->HwReady || !ext->SeBase) { SleepMs(10); continue; }
         UCHAR ptype = 0;
         if (!UartReadByteIdle(ext->SeBase, &ptype, 20, &ext->StopWorker)) continue;
@@ -899,8 +1048,14 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
                 ext->HwReady = BootWcn7850(ext);
                 if (ext->HwReady && !ext->ThreadHandle) {
                     ext->StopWorker = 0;
+                    InterlockedExchange(&ext->PowerPaused, 0);
                     if (NT_SUCCESS(PsCreateSystemThread(&ext->ThreadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL, BtRxWorker, ext))) {
                         ObReferenceObjectByHandle(ext->ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&ext->ThreadObj, NULL);
+                    }
+                }
+                if (ext->HwReady && !ext->TxThreadHandle) {
+                    if (NT_SUCCESS(PsCreateSystemThread(&ext->TxThreadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL, BtTxWorker, ext))) {
+                        ObReferenceObjectByHandle(ext->TxThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&ext->TxThreadObj, NULL);
                     }
                 }
             }
@@ -913,12 +1068,24 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
 
     if (mn == IRP_MN_REMOVE_DEVICE) {
         ext->StopWorker = 1;
+        InterlockedExchange(&ext->PowerPaused, 1);
+        KeSetEvent(&ext->TxEvent, IO_NO_INCREMENT, FALSE);
+        CancelListIrps(&ext->RxLock, &ext->PendingEvtIrps);
+        CancelListIrps(&ext->RxLock, &ext->PendingAclIrps);
+        CancelListIrps(&ext->TxQueueLock, &ext->PendingTxIrps);
+        if (ext->TxThreadObj) {
+            KeWaitForSingleObject(ext->TxThreadObj, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(ext->TxThreadObj);
+            ext->TxThreadObj = NULL;
+        }
+        if (ext->TxThreadHandle) { ZwClose(ext->TxThreadHandle); ext->TxThreadHandle = NULL; }
         if (ext->ThreadObj) {
             KeWaitForSingleObject(ext->ThreadObj, Executive, KernelMode, FALSE, NULL);
             ObDereferenceObject(ext->ThreadObj);
             ext->ThreadObj = NULL;
         }
         if (ext->ThreadHandle) { ZwClose(ext->ThreadHandle); ext->ThreadHandle = NULL; }
+        if (ext->PowerWorkItem) { IoFreeWorkItem(ext->PowerWorkItem); ext->PowerWorkItem = NULL; }
         if (ext->SeBase) { MmUnmapIoSpace((PVOID)ext->SeBase, 0x1000); ext->SeBase = NULL; }
         LogLine("OpenBtTransport: REMOVE_DEVICE\r\n");
         FlushTraceFile();
@@ -933,14 +1100,40 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT DevObj, PIRP Irp) {
     return IoCallDriver(ext->LowerDev, Irp);
 }
 
+static void PowerD0ResumeWork(PDEVICE_OBJECT DevObj, PVOID Context) {
+    UNREFERENCED_PARAMETER(DevObj);
+    PBT_DEV_EXT ext = (PBT_DEV_EXT)Context;
+    InterlockedExchange(&ext->PowerWorkQueued, 0);
+    if (!ext->StopWorker && ext->HwReady && ext->SeBase) {
+        EnsureGccAndGpio();
+        InterlockedExchange(&ext->PowerPaused, 0);
+    }
+}
+
+static NTSTATUS PowerD0Complete(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Context) {
+    UNREFERENCED_PARAMETER(DevObj);
+    PBT_DEV_EXT ext = (PBT_DEV_EXT)Context;
+    if (Irp->PendingReturned) IoMarkIrpPending(Irp);
+    if (NT_SUCCESS(Irp->IoStatus.Status) && ext->PowerWorkItem &&
+        InterlockedCompareExchange(&ext->PowerWorkQueued, 1, 0) == 0) {
+        IoQueueWorkItem(ext->PowerWorkItem, PowerD0ResumeWork, DelayedWorkQueue, ext);
+    }
+    PoStartNextPowerIrp(Irp);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS DispatchPower(PDEVICE_OBJECT DevObj, PIRP Irp) {
     PBT_DEV_EXT ext = (PBT_DEV_EXT)DevObj->DeviceExtension;
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
-    if (sp->MinorFunction == IRP_MN_SET_POWER &&
-        sp->Parameters.Power.Type == DevicePowerState &&
-        sp->Parameters.Power.State.DeviceState == PowerDeviceD0 &&
-        ext->HwReady && ext->SeBase) {
-        EnsureGccAndGpio();
+    if (sp->MinorFunction == IRP_MN_SET_POWER && sp->Parameters.Power.Type == DevicePowerState) {
+        if (sp->Parameters.Power.State.DeviceState == PowerDeviceD0) {
+            IoCopyCurrentIrpStackLocationToNext(Irp);
+            IoSetCompletionRoutine(Irp, PowerD0Complete, ext, TRUE, TRUE, TRUE);
+            return PoCallDriver(ext->LowerDev, Irp);
+        } else {
+            /* Entering D1/D2/D3: immediately pause MMIO polling and log flushes */
+            InterlockedExchange(&ext->PowerPaused, 1);
+        }
     }
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
@@ -957,17 +1150,19 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT DevObj, PIRP Irp) {
     PVOID outBuf = Irp->UserBuffer ? Irp->UserBuffer : Irp->AssociatedIrp.SystemBuffer;
 
     if (code == IOCTL_BTHX_GET_VERSION) {
+        NTSTATUS st;
         LogHex("BTHX_GET_VER", inLen, outLen);
         if (!outBuf || outLen < sizeof(BTHX_VERSION)) {
-            Irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
+            st = STATUS_BUFFER_TOO_SMALL;
             Irp->IoStatus.Information = 0;
         } else {
             ((PBTHX_VERSION)outBuf)->Version = BTHX_DDI_VERSION_1;
-            Irp->IoStatus.Status = STATUS_SUCCESS;
+            st = STATUS_SUCCESS;
             Irp->IoStatus.Information = sizeof(BTHX_VERSION);
         }
+        Irp->IoStatus.Status = st;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return Irp->IoStatus.Status;
+        return st;
     }
 
     if (code == IOCTL_BTHX_SET_VERSION) {
@@ -979,9 +1174,10 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT DevObj, PIRP Irp) {
     }
 
     if (code == IOCTL_BTHX_QUERY_CAPABILITIES) {
+        NTSTATUS st;
         LogHex("BTHX_CAP", inLen, outLen);
         if (!outBuf || outLen < sizeof(BTHX_CAPABILITIES)) {
-            Irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
+            st = STATUS_BUFFER_TOO_SMALL;
             Irp->IoStatus.Information = 0;
         } else {
             PBTHX_CAPABILITIES cap = (PBTHX_CAPABILITIES)outBuf;
@@ -991,20 +1187,22 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT DevObj, PIRP Irp) {
             cap->MaxScoChannels       = 1;
             cap->IsDeviceIdleCapable  = FALSE;
             cap->IsDeviceWakeCapable  = FALSE;
-            Irp->IoStatus.Status = STATUS_SUCCESS;
+            st = STATUS_SUCCESS;
             Irp->IoStatus.Information = sizeof(BTHX_CAPABILITIES);
         }
+        Irp->IoStatus.Status = st;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return Irp->IoStatus.Status;
+        return st;
     }
 
     if (code == IOCTL_BTHX_WRITE_HCI) {
-        if (!inBuf || inLen < FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) || !ext->HwReady || !ext->SeBase) {
+        if (!inBuf || inLen < FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) ||
+            !ext->HwReady || !ext->SeBase || InterlockedCompareExchange(&ext->PowerPaused, 0, 0)) {
             LogHex("BTHX_WR_BAD", inLen, outLen);
             Irp->IoStatus.Status = STATUS_INVALID_DEVICE_STATE;
             Irp->IoStatus.Information = 0;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return Irp->IoStatus.Status;
+            return STATUS_INVALID_DEVICE_STATE;
         }
         PBTHX_HCI_READ_WRITE_CONTEXT ctx = (PBTHX_HCI_READ_WRITE_CONTEXT)inBuf;
         ULONG dlen = ctx->DataLen;
@@ -1019,39 +1217,22 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT DevObj, PIRP Irp) {
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return STATUS_INVALID_PARAMETER;
         }
-        UCHAR *txBuf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, dlen + 1u, 'xTtB');
-        if (!txBuf) {
-            Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+        /* Queue to PASSIVE_LEVEL BtTxWorker (BTHX allows WRITE_HCI at <= DISPATCH_LEVEL) */
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&ext->TxQueueLock, &oldIrql);
+        IoMarkIrpPending(Irp);
+        IoSetCancelRoutine(Irp, CancelPendingTxIrp);
+        if (Irp->Cancel && IoSetCancelRoutine(Irp, NULL) != NULL) {
+            KeReleaseSpinLock(&ext->TxQueueLock, oldIrql);
+            Irp->IoStatus.Status = STATUS_CANCELLED;
             Irp->IoStatus.Information = 0;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return STATUS_CANCELLED;
         }
-        txBuf[0] = ctx->Type;
-        if (dlen > 0) RtlCopyMemory(txBuf + 1, ctx->Data, dlen);
-        KeWaitForSingleObject(&ext->TxLock, Executive, KernelMode, FALSE, NULL);
-        {
-            ULONG nowMs = RelMs();
-            if (g_LastRxMs != 0 && (nowMs - g_LastRxMs) > 3000u) {
-                LogHwSnap("TX_AFTER_IDLE", ext->SeBase);
-            }
-        }
-        BOOLEAN txOk = UartTxRaw(ext->SeBase, txBuf, dlen + 1u);
-        if (!txOk) {
-            LogHwSnap("TX_ERR_SNAP", ext->SeBase);
-            FlushTraceFile();
-        }
-        KeReleaseMutex(&ext->TxLock, FALSE);
-        ExFreePoolWithTag(txBuf, 'xTtB');
-
-        if (outBuf && outLen >= sizeof(ULONG)) {
-            *(PULONG)outBuf = dlen;
-            Irp->IoStatus.Information = sizeof(ULONG);
-        } else {
-            Irp->IoStatus.Information = dlen;
-        }
-        Irp->IoStatus.Status = STATUS_SUCCESS;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_SUCCESS;
+        InsertTailList(&ext->PendingTxIrps, &Irp->Tail.Overlay.ListEntry);
+        KeReleaseSpinLock(&ext->TxQueueLock, oldIrql);
+        KeSetEvent(&ext->TxEvent, IO_NO_INCREMENT, FALSE);
+        return STATUS_PENDING;
     }
 
     if (code == IOCTL_BTHX_READ_HCI) {
@@ -1093,8 +1274,7 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT DevObj, PIRP Irp) {
         }
         KeReleaseSpinLock(&ext->RxLock, oldIrql);
         if (haveBuffered) {
-            CompleteReadIrp(Irp, &pkt);
-            return Irp->IoStatus.Status;
+            return CompleteReadIrp(Irp, &pkt);
         }
     }
 
@@ -1115,12 +1295,18 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo) {
     if (!NT_SUCCESS(st)) return st;
     PBT_DEV_EXT ext = (PBT_DEV_EXT)fdo->DeviceExtension;
     RtlZeroMemory(ext, sizeof(*ext));
+    ext->SelfDev = fdo;
     KeInitializeMutex(&ext->TxLock, 0);
+    KeInitializeSpinLock(&ext->TxQueueLock);
+    InitializeListHead(&ext->PendingTxIrps);
+    KeInitializeEvent(&ext->TxEvent, SynchronizationEvent, FALSE);
     KeInitializeSpinLock(&ext->RxLock);
     InitializeListHead(&ext->PendingEvtIrps);
     InitializeListHead(&ext->PendingAclIrps);
+    ext->PowerWorkItem = IoAllocateWorkItem(fdo);
     ext->LowerDev = IoAttachDeviceToDeviceStack(fdo, Pdo);
     if (!ext->LowerDev) {
+        if (ext->PowerWorkItem) { IoFreeWorkItem(ext->PowerWorkItem); ext->PowerWorkItem = NULL; }
         IoDeleteDevice(fdo);
         return STATUS_NO_SUCH_DEVICE;
     }

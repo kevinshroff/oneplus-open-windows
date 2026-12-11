@@ -582,7 +582,14 @@ escape_done:
 VOID MsmCleanup(VOID)
 {
     while (!IsListEmpty(&g_Bos)) {
-        BoFree(CONTAINING_RECORD(g_Bos.Flink, TGPU_BO, Link));
+        TGPU_BO *bo = CONTAINING_RECORD(g_Bos.Flink, TGPU_BO, Link);
+        PLIST_ENTRY before = g_Bos.Flink;
+        BoFree(bo);
+        if (!IsListEmpty(&g_Bos) && g_Bos.Flink == before) {
+            /* BoFree retained an uncompleted BO; unlink so shutdown/TDR never infinite-loops */
+            RemoveEntryList(&bo->Link);
+            g_BoTable[bo->Handle] = NULL;
+        }
     }
 }
 

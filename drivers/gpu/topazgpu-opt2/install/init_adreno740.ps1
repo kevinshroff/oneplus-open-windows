@@ -1,4 +1,4 @@
-# OnePlus Open — Adreno 740 Option 2 boot init (SYSTEM, at startup).
+﻿# OnePlus Open — Adreno 740 Option 2 boot init (SYSTEM, at startup).
 # Starts OpenSmmuD0 + topazgpu_opt2 (WDDM display+render KMD) so DWM and D3D11 apps run on the Adreno 740
 # through ogpu_d3d10.dll. Crash guard: an unfinished previous start or a DWM crash loop disables the GPU path
 # (C:\topaz\gpu.disable) and the desktop stays on Microsoft Basic Display. Delete gpu.disable to re-arm.
@@ -20,11 +20,29 @@ Set-Content $pending (Get-Date -f s)
 Start-Sleep -Seconds 8
 if (Test-Path C:\TopazGpuW.log) { Move-Item C:\TopazGpuW.log C:\TopazGpuW.prev.log -Force }
 Set-ItemProperty "$svc\OpenSmmuD0" Start 3 -Type DWord
-Set-ItemProperty "$svc\OpenGpuStart" ImagePath "\SystemRoot\System32\drivers\topazgpu_opt2.sys" -Type ExpandString
+Set-ItemProperty "$svc\OpenGpuStart" ImagePath "\SystemRoot\System32\drivers\topazgpu_opt2_v9.sys" -Type ExpandString
 Set-ItemProperty "$svc\OpenGpuStart" Start 3 -Type DWord
+# Self-heal WDDM 1.3 Software class key (FeatureScore + UserModeDriverName) in case OPEN0515 was re-enumerated
+$drvRel = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\OPEN0515\0" -EA SilentlyContinue).Driver
+if ($drvRel) {
+    $clsKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$drvRel"
+    if (Test-Path $clsKey) {
+        Set-ItemProperty -LiteralPath $clsKey -Name FeatureScore -Value 0xD0 -Type DWord
+        Set-ItemProperty -LiteralPath $clsKey -Name UserModeDriverName -Value @('ogpu_d3d10.dll','ogpu_d3d10.dll','ogpu_d3d10.dll') -Type MultiString
+        Set-ItemProperty -LiteralPath $clsKey -Name InstalledDisplayDrivers -Value @('ogpu_d3d10','ogpu_d3d10','ogpu_d3d10') -Type MultiString
+        Set-ItemProperty -LiteralPath $clsKey -Name VgaCompatible -Value 0 -Type DWord
+    }
+}
 pnputil.exe /remove-device "ACPI\OPEN0182\1" | Out-Null
+pnputil.exe /restart-device "ACPI\OPEN0D01\1" | Out-Null
 pnputil.exe /scan-devices | Out-Null
-Start-Sleep -Seconds 15
+# Wait until OPEN0515 finishes StartDevice + StartAdapter (up to 15s), then disarm crash-guard window
+Start-Sleep -Seconds 5
+for ($i = 0; $i -lt 20; $i++) {
+    $d0 = Get-PnpDevice -InstanceId 'ACPI\OPEN0515\0' -EA SilentlyContinue
+    if ($d0 -and $d0.Status -eq 'OK' -and (Get-Service OpenGpuStart).Status -eq 'Running') { break }
+    Start-Sleep -Milliseconds 500
+}
 Disarm
 $dev = Get-PnpDevice -InstanceId 'ACPI\OPEN0515\0' -EA SilentlyContinue
 Log "OPEN0515 status $($dev.Status); OpenGpuStart $((Get-Service OpenGpuStart).Status)"

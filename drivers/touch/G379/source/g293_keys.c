@@ -123,20 +123,33 @@ static VOID Worker(PVOID context)
   ResetCounters(k);
   int acquired=G293KeyStreamRead(&io,&k->Core,k->Scratch,&sample);
   if(acquired==G293_STREAM_DROPPED||acquired==G293_STREAM_BUSY){
-   /* Retain first acquisition-gap trace before scratch is reused. No stale HID
-    * sample, synthetic release sample, controller reset or poison clearing. */
+   /* Retain first acquisition-gap trace, suspend report state, and keep polling
+    * instead of permanently killing the physical power button across standby gaps. */
    CacheFailure(k,STATUS_DEVICE_PROTOCOL_ERROR);
-   if(!G293StreamBudget((unsigned)acquired,&skipStreak)){k->Core.Fault=k->Scratch->Code;status=STATUS_DEVICE_PROTOCOL_ERROR;goto core_failure;}
+   (void)G293StreamBudget((unsigned)acquired,&skipStreak);
 #if G293_POWER_REPORTS
-   if(!P291Suspend(&k->Vhf.Power)){status=STATUS_IO_DEVICE_ERROR;break;}
+   (void)P291Suspend(&k->Vhf.Power);
 #else
-   if(!P291Suspend(&k->Observe)){status=STATUS_IO_DEVICE_ERROR;break;}
+   (void)P291Suspend(&k->Observe);
 #endif
    k->StablePower=0;InterlockedExchange(&k->LastPower,0);Publish(k);
-   if(!Wait(k,200000)){status=STATUS_CANCELLED;break;}
+   if(!Wait(k,1000000)){status=STATUS_CANCELLED;break;}
    continue;
   }
-  if(acquired!=G293_STREAM_SAMPLE){status=Available(k)?STATUS_DEVICE_PROTOCOL_ERROR:STATUS_CANCELLED;goto core_failure;}
+  if(acquired!=G293_STREAM_SAMPLE){
+   if(!Available(k)){status=STATUS_CANCELLED;break;}
+   CacheFailure(k,STATUS_DEVICE_PROTOCOL_ERROR);
+   InterlockedExchange(&k->LastCoreCode,(LONG)k->Core.Fault);
+   k->Core.Fault=0;
+#if G293_POWER_REPORTS
+   (void)P291Suspend(&k->Vhf.Power);
+#else
+   (void)P291Suspend(&k->Observe);
+#endif
+   k->StablePower=0;InterlockedExchange(&k->LastPower,0);Publish(k);
+   if(!Wait(k,1000000)){status=STATUS_CANCELLED;break;}
+   continue;
+  }
   (void)G293StreamBudget(G293_STREAM_SAMPLE,&skipStreak);
   RtlZeroMemory(&decoded,sizeof(decoded));decoded.AtUs=sample.AtUs;RtlCopyMemory(decoded.Raw,sample.Raw,3);
   if(!Available(k)){status=STATUS_CANCELLED;break;}
@@ -177,7 +190,12 @@ void G293KeysInitialize(G293_KEYS*k,WDFDEVICE device,void*owner,int(*available)(
 NTSTATUS G293KeysStart(G293_KEYS*k)
 {
  OBJECT_ATTRIBUTES attributes;NTSTATUS status;
- if(k->Thread)return STATUS_SUCCESS;
+ if(k->Thread){
+  if(InterlockedCompareExchange(&k->Running,0,0))return STATUS_SUCCESS;
+  (void)ZwWaitForSingleObject(k->Thread,FALSE,NULL);
+  (void)ZwClose(k->Thread);
+  k->Thread=NULL;
+ }
  if(!k->Available(k->Owner)||k->Epoch==MAXULONGLONG)return STATUS_INVALID_DEVICE_STATE;
  RtlZeroMemory(&k->Core,sizeof(k->Core));k->Sequence=0;k->Epoch++;
  k->AtUs=k->PowerDowns=k->LastDownUs=0;k->StablePower=0;

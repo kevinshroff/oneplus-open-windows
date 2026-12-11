@@ -296,11 +296,15 @@ VOID G98HIDControl(WDFQUEUE queue,WDFREQUEST request,size_t outputBytes,size_t i
 }
 NTSTATUS G98HIDD0Entry(WDFDEVICE device,WDF_POWER_DEVICE_STATE previous)
 {
- G98HID_CONTEXT*c=G98HIDContext(device);UNREFERENCED_PARAMETER(previous);OwnerLock(c);InterlockedIncrement(&c->Entries);InterlockedExchange(&c->D0,1);if(Available(c))InterlockedExchange(&c->Inhibit,0);if(Counter(&c->Started)&&Available(c)){if(c->Persistent&&Counter(&c->State)==G98_OWNER_DONE)(void)Start(c,NULL,G98_EPOCH_CYCLES);NTSTATUS keys=G293KeysStart(&c->PowerKeys);if(!NT_SUCCESS(keys)){OwnerUnlock(c);return keys;}}OwnerUnlock(c);return STATUS_SUCCESS;
+ G98HID_CONTEXT*c=G98HIDContext(device);UNREFERENCED_PARAMETER(previous);OwnerLock(c);InterlockedIncrement(&c->Entries);InterlockedExchange(&c->D0,1);if(Available(c))InterlockedExchange(&c->Inhibit,0);if(Counter(&c->Started)&&Available(c)){if(c->Persistent&&Counter(&c->State)==G98_OWNER_DONE)(void)Start(c,NULL,G98_EPOCH_CYCLES);(void)G293KeysStart(&c->PowerKeys);}OwnerUnlock(c);return STATUS_SUCCESS;
 }
 NTSTATUS G98HIDD0Exit(WDFDEVICE device,WDF_POWER_DEVICE_STATE target)
 {
- G98HID_CONTEXT*c=G98HIDContext(device);NTSTATUS s;UNREFERENCED_PARAMETER(target);OwnerLock(c);InterlockedExchange(&c->Inhibit,1);s=G293KeysStop(&c->PowerKeys);if(NT_SUCCESS(s))s=Join(c,G98_STOP_D0_EXIT);if(NT_SUCCESS(s)){InterlockedExchange(&c->D0,0);InterlockedIncrement(&c->Exits);}OwnerUnlock(c);return s;
+ G98HID_CONTEXT*c=G98HIDContext(device);NTSTATUS s;UNREFERENCED_PARAMETER(target);OwnerLock(c);InterlockedExchange(&c->Inhibit,1);
+ /* Never stop/delete G293Keys (HID\ONEPLUSOPENPOWERG293) on D0Exit:
+  * 1) Calling VhfDelete(..., TRUE) inside EvtDeviceD0Exit deadlocks PnP/Power (0x9F).
+  * 2) G293Keys is the sole physical power-button wake source during Modern Standby! */
+ s=Join(c,G98_STOP_D0_EXIT);if(NT_SUCCESS(s)){InterlockedExchange(&c->D0,0);InterlockedIncrement(&c->Exits);}OwnerUnlock(c);return s;
 }
 NTSTATUS G98HIDIoInit(WDFDEVICE device)
 {
@@ -308,11 +312,13 @@ NTSTATUS G98HIDIoInit(WDFDEVICE device)
 }
 NTSTATUS G98HIDSuspend(WDFDEVICE device)
 {
- G98HID_CONTEXT*c=G98HIDContext(device);NTSTATUS s;OwnerLock(c);InterlockedExchange(&c->Inhibit,1);s=G293KeysStop(&c->PowerKeys);if(NT_SUCCESS(s))s=Join(c,G98_STOP_SUSPEND);OwnerUnlock(c);return s;
+ G98HID_CONTEXT*c=G98HIDContext(device);NTSTATUS s;OwnerLock(c);InterlockedExchange(&c->Inhibit,1);
+ /* Keep G293Keys power button active across S0 suspend so physical wake works. */
+ s=Join(c,G98_STOP_SUSPEND);OwnerUnlock(c);return s;
 }
 NTSTATUS G98HIDRestart(WDFDEVICE device)
 {
- G98HID_CONTEXT*c=G98HIDContext(device);NTSTATUS status=STATUS_SUCCESS;OwnerLock(c);if(Counter(&c->D0)&&Available(c)){InterlockedExchange(&c->Inhibit,0);if(c->Persistent&&Counter(&c->State)==G98_OWNER_DONE)(void)Start(c,NULL,G98_EPOCH_CYCLES);status=G293KeysStart(&c->PowerKeys);}OwnerUnlock(c);return status;
+ G98HID_CONTEXT*c=G98HIDContext(device);OwnerLock(c);if(Counter(&c->D0)&&Available(c)){InterlockedExchange(&c->Inhibit,0);if(c->Persistent&&Counter(&c->State)==G98_OWNER_DONE)(void)Start(c,NULL,G98_EPOCH_CYCLES);(void)G293KeysStart(&c->PowerKeys);}OwnerUnlock(c);return STATUS_SUCCESS;
 }
 VOID G98HIDSurprise(WDFDEVICE device)
 {
@@ -362,7 +368,7 @@ NTSTATUS G98HIDAdd(WDFDRIVER driver,PWDFDEVICE_INIT init)
  WDF_FILEOBJECT_CONFIG_INIT(&files,G98HIDFileCreate,WDF_NO_EVENT_CALLBACK,G98HIDFileCleanup);WdfDeviceInitSetFileObjectConfig(init,&files,WDF_NO_OBJECT_ATTRIBUTES);
  WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&power);power.EvtDeviceD0Entry=G98HIDD0Entry;power.EvtDeviceD0Exit=G98HIDD0Exit;power.EvtDeviceSelfManagedIoInit=G98HIDIoInit;power.EvtDeviceSelfManagedIoSuspend=G98HIDSuspend;power.EvtDeviceSelfManagedIoRestart=G98HIDRestart;power.EvtDeviceSurpriseRemoval=G98HIDSurprise;WdfDeviceInitSetPnpPowerEventCallbacks(init,&power);
  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,G98HID_CONTEXT);attributes.ExecutionLevel=WdfExecutionLevelPassive;attributes.SynchronizationScope=WdfSynchronizationScopeNone;attributes.EvtCleanupCallback=G98HIDCleanup;
- status=WdfDeviceCreate(&init,&attributes,&device);if(!NT_SUCCESS(status))return status;c=G98HIDContext(device);KeInitializeMutex(&c->Control,0);G293KeysInitialize(&c->PowerKeys,device,c,KeysAvailable,PowerAdmission,Available);c->ControlInitialized=1;
+ status=WdfDeviceCreate(&init,&attributes,&device);if(!NT_SUCCESS(status))return status;c=G98HIDContext(device);KeInitializeMutex(&c->Control,0);G293KeysInitialize(&c->PowerKeys,device,c,Available,PowerAdmission,Available);c->ControlInitialized=1;
  c->CreateStatus=c->StartStatus=c->LastSubmit=STATUS_DEVICE_NOT_READY;
  {int admission=Admission(c,&identity);AdmissionRecord(device,&identity,admission);if(!admission)return STATUS_NOT_SUPPORTED;}
  c->Result=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*c->Result),'85GO');if(!c->Result)return STATUS_INSUFFICIENT_RESOURCES;RtlZeroMemory(c->Result,sizeof(*c->Result));

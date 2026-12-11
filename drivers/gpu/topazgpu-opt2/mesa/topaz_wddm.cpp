@@ -20,8 +20,11 @@
 #include "pipe/p_defines.h"
 #include "util/u_inlines.h"
 #include "util/os_time.h"
+#include "util/format/u_format.h"
 
 #include "../../../freedreno/drm/wddm/topazgpu_escape.h"
+
+extern "C" uint32_t fd_resource_bo_size(struct pipe_resource *prsc);
 
 static unsigned
 TopazD3dFormat(enum pipe_format f)
@@ -36,6 +39,14 @@ TopazD3dFormat(enum pipe_format f)
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8A8_SRGB:
       return 32;                                   /* D3DDDIFMT_A8B8G8R8 */
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+      return 31;                                   /* D3DDDIFMT_A2B10G10R10 */
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+      return 113;                                  /* D3DDDIFMT_A16B16G16R16F */
+   case PIPE_FORMAT_R8G8_UNORM:
+      return 91;                                   /* D3DDDIFMT_G8R8 */
+   case PIPE_FORMAT_R8_UNORM:
+      return 92;                                   /* D3DDDIFMT_R8 */
    default:
       return 0;
    }
@@ -47,8 +58,16 @@ TopazPipeFormat(unsigned d3d)
    switch (d3d) {
    case 22:
       return PIPE_FORMAT_B8G8R8X8_UNORM;
+   case 31:
+      return PIPE_FORMAT_R10G10B10A2_UNORM;
    case 32:
       return PIPE_FORMAT_R8G8B8A8_UNORM;
+   case 91:
+      return PIPE_FORMAT_R8G8_UNORM;
+   case 92:
+      return PIPE_FORMAT_R8_UNORM;
+   case 113:
+      return PIPE_FORMAT_R16G16B16A16_FLOAT;
    default:
       return PIPE_FORMAT_B8G8R8A8_UNORM;
    }
@@ -57,8 +76,14 @@ TopazPipeFormat(unsigned d3d)
 bool
 TopazWddmWanted(const D3D10DDIARG_CREATERESOURCE *pCreate)
 {
+   if (pCreate->SampleDesc.Count > 1) {
+      return false;
+   }
    return pCreate->pPrimaryDesc != NULL ||
-          (pCreate->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||
+          (pCreate->MiscFlags & (D3D10_DDI_RESOURCE_MISC_SHARED |
+                                 0x00000100u /* SHARED_KEYEDMUTEX */ |
+                                 0x00001000u /* RESTRICT_SHARED_RESOURCE_DRIVER */ |
+                                 0x00002000u /* CROSS_ADAPTER */)) ||
           (pCreate->BindFlags & D3D10_DDI_BIND_PRESENT);
 }
 
@@ -97,7 +122,14 @@ TopazWddmCreateAllocation(Device *pDevice, Resource *pResource, const D3D10DDIAR
    a.format = TopazD3dFormat(res->format);
    a.bo = (unsigned)(uintptr_t)wh.handle;
    a.bo_offset = wh.offset;
-   a.size = wh.stride * res->height0;
+   {
+      uint32_t bo_sz = fd_resource_bo_size(res);
+      uint32_t min_sz = wh.stride * util_format_get_nblocksy(res->format, res->height0);
+      a.size = bo_sz ? bo_sz : ((min_sz + 4095u) & ~4095u);
+   }
+   a.reserved[1] = (unsigned)(pCreate->Format != DXGI_FORMAT_UNKNOWN
+                                 ? pCreate->Format
+                                 : FormatDeTranslate(res->format));
    if (pCreate->pPrimaryDesc && !noScanout) {
       a.flags |= TOPAZGPU_ALLOC_F_PRIMARY;
       a.vidpn = pCreate->pPrimaryDesc->VidPnSourceId;
@@ -116,51 +148,108 @@ TopazWddmCreateAllocation(Device *pDevice, Resource *pResource, const D3D10DDIAR
       return E_OUTOFMEMORY;
    }
    pResource->hAllocation = ai.hAllocation;
+   pResource->hRTResource = pDevice->device.hRTResource;
    return S_OK;
 }
 
 void
 TopazWddmDestroyAllocation(Device *pDevice, Resource *pResource)
 {
-   /* allocations made with hRTResource belong to the runtime resource: the runtime frees them
-      (pfnDeallocateCb here returned STATUS_INVALID_PARAMETER, D3D11 journal) */
-   (void)pDevice;
-   pResource->hAllocation = 0;
+   if (pDevice && pResource && (pResource->hRTResource != NULL || pResource->hAllocation != 0)) {
+      NTSTATUS st = pDevice->device.base.destroyAllocation(
+         &pDevice->device.base, pResource->hRTResource, pResource->hAllocation);
+      if (st < 0) {
+         TopazWddmLogf("topaz: DeallocateCb res %p alloc 0x%x failed 0x%08lx\n",
+                       pResource->hRTResource, pResource->hAllocation, (unsigned long)st);
+      }
+   }
+   if (pResource) {
+      pResource->hAllocation = 0;
+      pResource->hRTResource = NULL;
+   }
 }
 
 /* OpenResource of a resource created by another process / the kernel: import its BO by name */
 struct pipe_resource *
-TopazWddmOpen(Device *pDevice, const D3D10DDIARG_OPENRESOURCE *pOpen, D3DKMT_HANDLE *phAllocation)
+TopazWddmOpen(Device *pDevice, const D3D10DDIARG_OPENRESOURCE *pOpen,
+              D3DKMT_HANDLE *phAllocation, DXGI_FORMAT *pOutFormat)
 {
-   const struct topazgpu_alloc *a;
+   const struct topazgpu_alloc *a = NULL;
+   D3DKMT_HANDLE hAlloc = 0;
    struct pipe_resource templat;
    struct winsys_handle wh;
 
    if (pOpen->NumAllocations < 1 || pOpen->pOpenAllocationInfo == NULL) {
       return NULL;
    }
-   a = (const struct topazgpu_alloc *)pOpen->pOpenAllocationInfo[0].pPrivateDriverData;
-   if (a == NULL || pOpen->pOpenAllocationInfo[0].PrivateDriverDataSize < sizeof(*a) ||
-       a->magic != TOPAZGPU_ALLOC_MAGIC || a->bo == 0) {
-      TopazWddmLogf("topaz: OpenResource without a BO (kind %u)\n", a ? a->kind : ~0u);
+   for (UINT i = 0; i < pOpen->NumAllocations; ++i) {
+      const VOID *priv = NULL;
+      UINT privSize = 0;
+      D3DKMT_HANDLE h = 0;
+      if (pDevice->useOpenAllocInfo2) {
+         priv = pOpen->pOpenAllocationInfo2[i].pPrivateDriverData;
+         privSize = pOpen->pOpenAllocationInfo2[i].PrivateDriverDataSize;
+         h = pOpen->pOpenAllocationInfo2[i].hAllocation;
+      } else {
+         priv = pOpen->pOpenAllocationInfo[i].pPrivateDriverData;
+         privSize = pOpen->pOpenAllocationInfo[i].PrivateDriverDataSize;
+         h = pOpen->pOpenAllocationInfo[i].hAllocation;
+      }
+      if (priv != NULL && privSize >= sizeof(*a)) {
+         const struct topazgpu_alloc *cand = (const struct topazgpu_alloc *)priv;
+         if (cand->magic == TOPAZGPU_ALLOC_MAGIC && cand->bo != 0) {
+            a = cand;
+            hAlloc = h;
+            break;
+         }
+      }
+   }
+   if (a == NULL) {
+      const struct topazgpu_alloc *a0 = (const struct topazgpu_alloc *)
+         (pDevice->useOpenAllocInfo2 ? pOpen->pOpenAllocationInfo2[0].pPrivateDriverData
+                                     : pOpen->pOpenAllocationInfo[0].pPrivateDriverData);
+      TopazWddmLogf("topaz: OpenResource without a BO (kind %u)\n", a0 ? a0->kind : ~0u);
       return NULL;
    }
    memset(&templat, 0, sizeof(templat));
    templat.target = PIPE_TEXTURE_2D;
-   templat.format = TopazPipeFormat(a->format);
+   {
+      enum pipe_format pf = PIPE_FORMAT_NONE;
+      if (a->reserved[1] != 0) {
+         pf = FormatTranslate((DXGI_FORMAT)a->reserved[1], false);
+      }
+      if (pf == PIPE_FORMAT_NONE) {
+         pf = TopazPipeFormat(a->format);
+      }
+      templat.format = pf;
+      if (pOutFormat) {
+         *pOutFormat = a->reserved[1] != 0 ? (DXGI_FORMAT)a->reserved[1] : FormatDeTranslate(pf);
+      }
+   }
    templat.width0 = a->width;
    templat.height0 = a->height;
    templat.depth0 = 1;
    templat.array_size = 1;
    templat.last_level = 0;
-   templat.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
+   if (util_format_is_depth_or_stencil(templat.format)) {
+      templat.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
+   } else if (templat.format == PIPE_FORMAT_NV12) {
+      templat.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
+   } else {
+      templat.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
+   }
    memset(&wh, 0, sizeof(wh));
    wh.type = WINSYS_HANDLE_TYPE_SHARED;
    wh.handle = (HANDLE)(uintptr_t)a->bo;
    wh.stride = a->pitch;
    wh.offset = a->bo_offset;
-   *phAllocation = pOpen->pOpenAllocationInfo[0].hAllocation;
-   return pDevice->screen->resource_from_handle(pDevice->screen, &templat, &wh, 0);
+   struct pipe_resource *res = pDevice->screen->resource_from_handle(pDevice->screen, &templat, &wh, 0);
+   if (res) {
+      *phAllocation = hAlloc;
+   } else {
+      *phAllocation = 0;
+   }
+   return res;
 }
 
 extern "C" void fd_bo_cache_debug_stats(unsigned *v);
@@ -343,13 +432,15 @@ TopazWddmNoFlip(void)
    return GetFileAttributesA("C:\\topaz\\umd.noflip") != INVALID_FILE_ATTRIBUTES;
 }
 
-/* opt-in while experimental: env TOPAZGPU_ENABLE or C:\topaz\umd.enable (needed for DWM) */
+/* Default ON (opt-out via C:\topaz\umd.disable or TOPAZGPU_DISABLE=1) so AppContainer /
+ * Low-Integrity sandboxes (e.g. Chrome GPU) never get ACCESS_DENIED -> E_FAIL. */
 bool
 TopazWddmEnabled(void)
 {
    TopazWddmLogInit();
-   bool on = GetEnvironmentVariableA("TOPAZGPU_ENABLE", NULL, 0) != 0 ||
-             GetFileAttributesA("C:\\topaz\\umd.enable") != INVALID_FILE_ATTRIBUTES;
+   const char *dis = getenv("TOPAZGPU_DISABLE");
+   bool on = !(dis && dis[0] == '1') &&
+             GetFileAttributesA("C:\\topaz\\umd.disable") == INVALID_FILE_ATTRIBUTES;
    /* C:\topaz\umd.dwmonly: only dwm.exe uses the Adreno UMD; other processes fail OpenAdapter and the D3D
     * runtime falls back (WARP) - safety switch while app processes crash/hang on our UMD */
    if (on && GetFileAttributesA("C:\\topaz\\umd.dwmonly") != INVALID_FILE_ATTRIBUTES) {

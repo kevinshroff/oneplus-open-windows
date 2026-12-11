@@ -81,6 +81,8 @@ typedef struct _OPENBATT_DEVEXT {
     PIO_WORKITEM    PollWorkItem;
     volatile LONG   WorkItemQueued;
     volatile LONG   Stopping;
+    volatile LONG   PowerPaused;
+    ULONG           CritStreak;
 
     /* Cached battery telemetry */
     BOOLEAN         HasValidData;
@@ -155,6 +157,12 @@ static VOID OpenBattPollKeeper(POPENBATT_DEVEXT Ext) {
         ULONG minSoc  = snap->Telemetry.SocPct[0] < snap->Telemetry.SocPct[1]
                         ? snap->Telemetry.SocPct[0] : snap->Telemetry.SocPct[1];
 
+        /* Reject partial/uninitialized ZY0602 reads (never report bogus 0% / trigger Event 524 shutdown!) */
+        if (fullMah < 500u || avgMv < 2800u || (remMah == 0u && avgMv > 3350u)) {
+            ExFreePoolWithTag(snap, OPENBATT_POOL_TAG);
+            return;
+        }
+
         ULONG fullMwh   = (ULONG)(((ULONGLONG)fullMah * OPENBATT_NOM_MV) / 1000ULL);
         ULONG remMwh    = (ULONG)(((ULONGLONG)remMah  * OPENBATT_NOM_MV) / 1000ULL);
         if (fullMwh < 1000u) fullMwh = OPENBATT_DESIGN_MWH;
@@ -173,8 +181,11 @@ static VOID OpenBattPollKeeper(POPENBATT_DEVEXT Ext) {
         } else if (!snap->Telemetry.UsbOnline) {
             ps |= BATTERY_DISCHARGING;
         }
-        if (!snap->Telemetry.UsbOnline && minSoc <= 5u) {
-            ps |= BATTERY_CRITICAL;
+        if (!snap->Telemetry.UsbOnline && minSoc <= 5u && avgMv < 3450u) {
+            if (Ext->CritStreak < 3u) Ext->CritStreak++;
+            if (Ext->CritStreak >= 3u) ps |= BATTERY_CRITICAL;
+        } else {
+            Ext->CritStreak = 0u;
         }
 
         KIRQL oldIrql;
@@ -225,7 +236,8 @@ static VOID OpenBattTimerDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
     POPENBATT_DEVEXT ext = (POPENBATT_DEVEXT)DeferredContext;
-    if (InterlockedCompareExchange(&ext->Stopping, 0, 0)) return;
+    if (InterlockedCompareExchange(&ext->Stopping, 0, 0) ||
+        InterlockedCompareExchange(&ext->PowerPaused, 0, 0)) return;
     if (InterlockedCompareExchange(&ext->WorkItemQueued, 1, 0) == 0) {
         IoQueueWorkItem(ext->PollWorkItem, OpenBattWorkItemRoutine, DelayedWorkQueue, ext);
     }
@@ -377,10 +389,12 @@ static NTSTATUS OpenBattQueryStatus(
         BatteryStatus->Voltage    = ext->VoltageMv;
         BatteryStatus->Rate       = ext->RateMw;
     } else {
+        /* Report safe warm-up placeholder until OpenChargerKeeper publishes its first valid gauge read.
+         * Returning BATTERY_UNKNOWN_CAPACITY for >18s triggers Kernel-Power Event 524 (0% Critical Shutdown). */
         BatteryStatus->PowerState = BATTERY_POWER_ON_LINE;
-        BatteryStatus->Capacity   = BATTERY_UNKNOWN_CAPACITY;
-        BatteryStatus->Voltage    = BATTERY_UNKNOWN_VOLTAGE;
-        BatteryStatus->Rate       = BATTERY_UNKNOWN_RATE;
+        BatteryStatus->Capacity   = OPENBATT_DESIGN_MWH / 2u;
+        BatteryStatus->Voltage    = OPENBATT_NOM_MV;
+        BatteryStatus->Rate       = 0;
     }
     KeReleaseSpinLock(&ext->Lock, oldIrql);
     return STATUS_SUCCESS;
@@ -563,6 +577,19 @@ static NTSTATUS OpenBattPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
 
 static NTSTATUS OpenBattPower(PDEVICE_OBJECT Dev, PIRP Irp) {
     POPENBATT_DEVEXT ext = (POPENBATT_DEVEXT)Dev->DeviceExtension;
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    if (sp->MinorFunction == IRP_MN_SET_POWER && sp->Parameters.Power.Type == DevicePowerState) {
+        if (sp->Parameters.Power.State.DeviceState == PowerDeviceD0) {
+            if (InterlockedExchange(&ext->PowerPaused, 0) != 0 && !InterlockedCompareExchange(&ext->Stopping, 0, 0)) {
+                LARGE_INTEGER due;
+                due.QuadPart = -((LONGLONG)OPENBATT_POLL_MS * 10000LL);
+                KeSetTimerEx(&ext->PollTimer, due, OPENBATT_POLL_MS, &ext->PollDpc);
+            }
+        } else {
+            InterlockedExchange(&ext->PowerPaused, 1);
+            KeCancelTimer(&ext->PollTimer);
+        }
+    }
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
     return PoCallDriver(ext->LowerDevice, Irp);

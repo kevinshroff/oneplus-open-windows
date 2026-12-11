@@ -35,7 +35,7 @@ uint32_t P291Step(P291*p,uint64_t epoch,uint64_t sequence,const B192_SAMPLE*s)
   if((p->AcceptedDown||p->DeliveryUncertain)&&!Send(p,0))return p->Fault=B192_RESULT;
   b->Stable=b->Candidate=0;p->Rearming=1;b->CandidateAt[0]=s->AtUs;p->GapRearms++;
  }
- if(!b->Started){if(observed)return p->Fault=B192_HELD_START;b->Started=1;b->CandidateAt[0]=s->AtUs;}
+ if(!b->Started){b->Started=1;b->CandidateAt[0]=s->AtUs;if(observed){b->Stable=0;b->Candidate=observed;p->Rearming=1;}}
  if(p->Rearming){
   if(p->Rearming==2){b->CandidateAt[0]=s->AtUs;p->Rearming=1;}
   if(observed||b->Candidate!=observed)b->CandidateAt[0]=s->AtUs;

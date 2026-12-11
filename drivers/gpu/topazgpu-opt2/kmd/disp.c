@@ -1117,7 +1117,10 @@ static VOID CopyFrameToFb(PUCHAR Src, ULONG SrcPitch, ULONG W, ULONG H, BOOLEAN 
     for (i = 0; i < COPY_WORKERS; i++) {
         KeSetEvent(&g_CopyGo[i], IO_NO_INCREMENT, FALSE);
     }
-    KeWaitForSingleObject(&g_CopyDone, Executive, KernelMode, FALSE, NULL);
+    {
+        PVOID wobjs[2] = { &g_CopyDone, &g_CopyStop };
+        KeWaitForMultipleObjects(2, wobjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+    }
 }
 
 static LONG64 NowUs(VOID)
@@ -1219,11 +1222,26 @@ VOID DispAllocDestroyed(TGPU_ALLOCATION *Al)
         LogPrint("scanout: primary %p destroyed while scanned out\n", Al);
     }
     if (g_Cb4On && Al != NULL && Al->Bo != NULL) {
-        if (g_DirectActive && g_ScanCur != NULL && g_ScanCur->Bo == Al->Bo) {
-            DirectSelect(NULL);
+        BOOLEAN mapped = FALSE;
+        for (ULONG si = 0; si < SCAN_SLOTS; si++) {
+            if (g_ScanMap[si].Refs && g_ScanMap[si].Bo == Al->Bo) {
+                mapped = TRUE;
+                break;
+            }
         }
-        KeStallExecutionProcessor(20000);                /* let the MDP latch away from it */
-        ScanUnmapLocked(Al->Bo);
+        if (mapped) {
+            if (g_DirectActive && g_ScanCur != NULL && g_ScanCur->Bo == Al->Bo) {
+                DirectSelect(NULL);
+            }
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                LARGE_INTEGER dt;
+                dt.QuadPart = -180000LL; /* 18 ms sleep lets MDP latch away without busy-stalling */
+                KeDelayExecutionThread(KernelMode, FALSE, &dt);
+            } else {
+                KeStallExecutionProcessor(18000);
+            }
+            ScanUnmapLocked(Al->Bo);
+        }
     }
     KeReleaseMutex(&g_ScanLock, FALSE);
 }
@@ -2299,15 +2317,22 @@ static VOID BlSleepMs(ULONG Ms)
    With C:\topaz\panel.dcs_sleep present, also send true MIPI DCS 0x28/0x10 (Display Off / Sleep In)
    and 0x11/0x29 (Sleep Out / Display On) to power down the OLED DDIC during screen-off / Modern Standby. */
 static BOOLEAN g_PanelSleeping;
+static BOOLEAN g_PanelDcsSleepCached;
+static BOOLEAN g_PanelDcsSleepChecked;
 static VOID BlPanel(BOOLEAN On)
 {
     UCHAR cmd[3];
-    ULONG level = BlLevel(g_Brightness);
-    BOOLEAN done, dcsSleep = FileExists(L"\\??\\C:\\topaz\\panel.dcs_sleep");
+    ULONG level;
+    BOOLEAN done;
 
     if (g_Dsi == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
+    if (!g_PanelDcsSleepChecked) {
+        g_PanelDcsSleepCached = FileExists(L"\\??\\C:\\topaz\\panel.dcs_sleep");
+        g_PanelDcsSleepChecked = TRUE;
+    }
+    level = BlLevel(g_Brightness);
     if (!On) {
         level = 0;
     } else if (level < 1) {
@@ -2319,12 +2344,14 @@ static VOID BlPanel(BOOLEAN On)
     KeWaitForSingleObject(&g_BlLock, Executive, KernelMode, FALSE, NULL);
     if (!On) {
         done = DsiDcsLong(cmd, sizeof(cmd));
-        if (dcsSleep && !g_PanelSleeping) {
+        if (g_PanelDcsSleepCached && !g_PanelSleeping) {
             BOOLEAN d28 = DsiDcsShort(0x28);    /* DCS Display Off */
             BlSleepMs(20);
             BOOLEAN d10 = DsiDcsShort(0x10);    /* DCS Enter Sleep Mode */
             BlSleepMs(120);
-            g_PanelSleeping = TRUE;
+            if (d28 && d10) {
+                g_PanelSleeping = TRUE;
+            }
             LogPrint("panel dcs sleep-in: 0x28=%d 0x10=%d\n", d28 ? 1 : 0, d10 ? 1 : 0);
         }
     } else {
@@ -2333,13 +2360,35 @@ static VOID BlPanel(BOOLEAN On)
             BlSleepMs(120);
             BOOLEAN d29 = DsiDcsShort(0x29);    /* DCS Display On */
             BlSleepMs(20);
-            g_PanelSleeping = FALSE;
-            LogPrint("panel dcs sleep-out: 0x11=%d 0x29=%d\n", d11 ? 1 : 0, d29 ? 1 : 0);
+            if (d11 && d29) {
+                g_PanelSleeping = FALSE;
+            } else {
+                /* Retry once if DSI woke slowly */
+                BlSleepMs(20);
+                d11 = d11 || DsiDcsShort(0x11);
+                BlSleepMs(120);
+                d29 = d29 || DsiDcsShort(0x29);
+                BlSleepMs(20);
+                if (d11 && d29) g_PanelSleeping = FALSE;
+            }
+            LogPrint("panel dcs sleep-out: 0x11=%d 0x29=%d sleeping=%d\n", d11 ? 1 : 0, d29 ? 1 : 0, g_PanelSleeping ? 1 : 0);
         }
         done = DsiDcsLong(cmd, sizeof(cmd));
     }
     KeReleaseMutex(&g_BlLock, FALSE);
     LogPrint("panel %s (backlight 0x%03x): %s\n", On ? "on" : "off", level, done ? "done" : "NO DONE");
+}
+
+BOOLEAN DispIsVisible(VOID)
+{
+    return g_Visible ? TRUE : FALSE;
+}
+
+VOID DispSetPanelPower(BOOLEAN On)
+{
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        BlPanel(On);
+    }
 }
 
 static NTSTATUS APIENTRY BlGet(HANDLE Ctx, UCHAR *Pct)

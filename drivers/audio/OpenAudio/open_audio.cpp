@@ -1,5 +1,5 @@
 /*
- * OpenAudio.sys (v1.0.0.38) — Windows 11 ARM64 PortCls WaveRT + Topology Speaker Audio Driver
+ * OpenAudio.sys (v1.0.0.39) — Windows 11 ARM64 PortCls WaveRT + Topology Speaker Audio Driver
  * for OnePlus Open (Qualcomm SM8550 AudioReach SPF + 3x NXP TFA9873 B0 Amplifiers).
  *
  * Bridges Windows Audiosrv / WASAPI ("Speakers (OnePlus Open)", 48 kHz 16/32-bit stereo)
@@ -108,6 +108,7 @@ typedef struct {
     HANDLE         ThreadHandle;
     PETHREAD       ThreadObject;
     KEVENT         WakeEvent;
+    KEVENT         PowerDoneEvent;
     BOOLEAN        HwReady;
     ULONG          MapHandle;
     ULONG          TokenSeq;
@@ -215,12 +216,19 @@ static void SleepMs(ULONG ms) {
 }
 
 /* ---- Helpers to talk to \Device\OpenChargerKeeper at PASSIVE_LEVEL ---- */
+extern "C" NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(
+    HANDLE Handle,
+    BOOLEAN Alertable,
+    PLARGE_INTEGER Timeout);
+
 static NTSTATUS CkIoctl(HANDLE h, ULONG code, PVOID inBuf, ULONG inLen, PVOID outBuf, ULONG outLen, ULONG *retLen) {
     IO_STATUS_BLOCK iosb;
     RtlZeroMemory(&iosb, sizeof(iosb));
     NTSTATUS st = ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb, code, inBuf, inLen, outBuf, outLen);
     if (st == STATUS_PENDING) {
-        SleepMs(5);
+        /* Wait for synchronous completion so stack iosb is never touched after return */
+        ZwWaitForSingleObject(h, FALSE, NULL);
+        st = iosb.Status;
     }
     if (retLen) *retLen = (ULONG)iosb.Information;
     return st;
@@ -754,6 +762,7 @@ static void OpenAudioWorker(PVOID Context) {
                 }
                 WaitTfaLocked(hCk, 120u);
             }
+            KeSetEvent(&g_Eng.PowerDoneEvent, 0, FALSE);
         }
 
         /* Clean click-free STOP/PAUSE drain: 2 ms 4-ch fade-out-to-zero + 2 ms silence tail + wait drain */
@@ -953,9 +962,15 @@ static void OpenAudioWorker(PVOID Context) {
                 ExSetTimerResolution(10000u, FALSE);
                 hiResTimer = FALSE;
             }
-            LARGE_INTEGER to;
-            to.QuadPart = -500000LL; /* 50 ms idle poll */
-            KeWaitForSingleObject(&g_Eng.WakeEvent, Executive, KernelMode, FALSE, &to);
+            if (InterlockedCompareExchange(&g_Eng.PowerD3, 0, 0) != 0 &&
+                InterlockedCompareExchange(&g_Eng.PowerDirty, 0, 0) == 0) {
+                /* Parked in D3 / Modern Standby: zero periodic timer wakeups until D0 resume or unload */
+                KeWaitForSingleObject(&g_Eng.WakeEvent, Executive, KernelMode, FALSE, NULL);
+            } else {
+                LARGE_INTEGER to;
+                to.QuadPart = -500000LL; /* 50 ms idle poll while D0 */
+                KeWaitForSingleObject(&g_Eng.WakeEvent, Executive, KernelMode, FALSE, &to);
+            }
             KeClearEvent(&g_Eng.WakeEvent);
         }
     }
@@ -1407,9 +1422,16 @@ public:
             if (g_Eng.NotifTimer) ExCancelTimer(g_Eng.NotifTimer, NULL);
             g_Eng.Running = 0;
         }
+        KeClearEvent(&g_Eng.PowerDoneEvent);
         InterlockedExchange(&g_Eng.PowerD3, d3);
         InterlockedExchange(&g_Eng.PowerDirty, 1);
         KeSetEvent(&g_Eng.WakeEvent, 0, FALSE);
+        if (d3 && g_Eng.HwReady && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            /* Wait bounded 500 ms so TFA9873 PWDN finishes cleanly before system enters Modern Standby */
+            LARGE_INTEGER wt;
+            wt.QuadPart = -5000000LL;
+            KeWaitForSingleObject(&g_Eng.PowerDoneEvent, Executive, KernelMode, FALSE, &wt);
+        }
     }
     STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&m_Ref); }
     STDMETHODIMP_(ULONG) Release() override {
@@ -1456,6 +1478,7 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DevObj, PIRP Irp, PRESOURCELIST ResLi
         RtlZeroMemory(&g_Eng, sizeof(g_Eng));
         KeInitializeSpinLock(&g_Eng.StreamLock);
         KeInitializeEvent(&g_Eng.WakeEvent, NotificationEvent, FALSE);
+        KeInitializeEvent(&g_Eng.PowerDoneEvent, NotificationEvent, TRUE);
         KeQueryPerformanceCounter(&freq);
         g_Eng.QpcFreq = (ULONGLONG)freq.QuadPart;
         g_Eng.VolDb16 = -16 * 65536; /* -16 dB comfortable startup volume (~45%) */

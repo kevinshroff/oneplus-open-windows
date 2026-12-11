@@ -187,6 +187,8 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
 
 /* Heartbeat: VidSch/GPU/display counters at PASSIVE (DPC-context logs only reach DbgPrint). */
 VOID DispLogStats(VOID);
+BOOLEAN DispIsVisible(VOID);
+VOID DispSetPanelPower(BOOLEAN On);
 ULONG HwCompletedFence(VOID);
 static KEVENT g_HbStop;
 static PKTHREAD g_HbThread;
@@ -200,14 +202,15 @@ static VOID HbThread(PVOID Ctx)
         dt.QuadPart = -50000000LL;                                /* every 5 s */
         if (KeWaitForSingleObject(&g_HbStop, Executive, KernelMode, FALSE, &dt) == STATUS_SUCCESS) break;
         n++;
-        {
+        if (DispIsVisible()) {
             extern volatile LONG64 g_StWaits, g_StWaitUs, g_StWaitMaxUs, g_StSubmits;
-            extern volatile LONG g_DcvsIdx, g_DcvsBusyPm, g_DcvsVotes, g_DcvsFails, g_DcvsOn;            LogPrint("HB %u vidsch submitted %u completed %u | gpu fence %u submits %lld waits %lld waitUs %lld waitMaxUs %lld"
+            extern volatile LONG g_DcvsIdx, g_DcvsBusyPm, g_DcvsVotes, g_DcvsFails, g_DcvsOn;
+            LogPrint("HB %u vidsch submitted %u completed %u | gpu fence %u submits %lld waits %lld waitUs %lld waitMaxUs %lld"
                      " | dcvs %s idx %d busy %d%% votes %d fails %d\n",
                      n, a->LastSubmittedFence, a->LastCompletedFence, HwCompletedFence(), g_StSubmits, g_StWaits,
                      g_StWaitUs, g_StWaitMaxUs, g_DcvsOn ? "on" : "off", g_DcvsIdx, g_DcvsBusyPm / 10, g_DcvsVotes, g_DcvsFails);
+            DispLogStats();
         }
-        DispLogStats();
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -237,8 +240,8 @@ static NTSTATUS TgStopDevice(const PVOID Ctx)
     UNREFERENCED_PARAMETER(Ctx);
     LogPrint("StopDevice\n");
     HbStop();
-    DispStop();
     EngStop();
+    DispStop();
 
     MsmCleanup();
     HwStop();
@@ -279,11 +282,11 @@ static VOID TgDpcRoutine(const PVOID Ctx)
 
 static NTSTATUS TgSetPowerState(const PVOID Ctx, ULONG Uid, DEVICE_POWER_STATE Ps, POWER_ACTION Action)
 {
-    LogPrint("%s\n", "TgSetPowerState");
+    LogPrint("TgSetPowerState uid=0x%x ps=%u action=%u\n", Uid, (ULONG)Ps, (ULONG)Action);
     UNREFERENCED_PARAMETER(Ctx);
-    UNREFERENCED_PARAMETER(Uid);
-    if (Ps != PowerDeviceD0) return STATUS_NOT_SUPPORTED;
-    UNREFERENCED_PARAMETER(Action);
+    if (Uid != DISPLAY_ADAPTER_HW_ID) {
+        DispSetPanelPower(Ps == PowerDeviceD0);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -829,8 +832,8 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
     /* v0.36: flips need no command (the MMIO flip is SetVidPnSourceAddress, as viogpu3d). Before, Dxgkrnl
        handed flips a DMA buffer without private data and we answered STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER
        (0xC01E0001) forever: every DWM flip failed in pfnPresentCb with E_FAIL. */
-    if (A->Flags.Flip) {
-        if (++count <= 400 || A->Flags.Rotate) {
+    if (A->Flags.Flip || (!A->Flags.Blt && !A->Flags.ColorFill)) {
+        if (A->Flags.Flip && (++count <= 400 || A->Flags.Rotate)) {
             LogPrint("Present: flip src %p flags %x rotFlag %u dma %u priv %u\n", src->hDeviceSpecificAllocation,
                      A->Flags.Value, A->Flags.Rotate ? 1u : 0u, A->DmaSize, A->DmaBufferPrivateDataSize);
         }
@@ -1199,8 +1202,8 @@ static NTSTATUS TgStopDeviceAndReleasePostDisplayOwnership(PVOID Ctx, D3DDDI_VID
     LogPrint("StopDeviceAndReleasePostDisplayOwnership: target %u\n", TargetId);
     DispGetPostInfo(Info);
     HbStop();
-    DispStop();
     EngStop();
+    DispStop();
     return STATUS_SUCCESS;
 }
 

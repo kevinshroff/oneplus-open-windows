@@ -1,13 +1,19 @@
 /*
  * OpenPowerLpi.asl — SM8550 (Qualcomm Kalama / OnePlus Open) ACPI _LPI
- * Processor Container & Low Power Idle (C1 WFI, C2 Core PC, C3 Cluster PC,
- * Platform DRIPS / S0ix) definition for Windows 11 ARM64.
+ * Processor Container & Low Power Idle (C1 WFI, C2 Core PC) definition for
+ * Windows 11 ARM64.
  *
- * Exact PSCI CPU_SUSPEND composite power_state IDs from stock sm8550.dtsi:
+ * Verified PSCI CPU_SUSPEND power_state IDs from stock sm8550.dtsi:
  *   - C1 (WFI):                 0xFFFFFFFF (architectural WFI)
  *   - C2 (Core power collapse): 0x40000004 (silver/gold/prime rail PC)
- *   - C3 (Cluster PC, L3):      0x40000004 | 0x01000040 = 0x41000044 (cluster_sleep_0)
- *   - DRIPS (Cluster + CX):     0x41000044 | 0x0000C300 = 0x4100C344 (cluster_sleep_1)
+ *
+ * NOTE: CLUS (C3, 0x41000044) and SYSM (DRIPS/CX collapse, 0x4100C344) are
+ * intentionally disabled (Flags = Zero, EnabledParentState = Zero) because:
+ *   1) Integer container EntryMethod caused Windows HalpPsciSuspend to invoke
+ *      PSCI_CPU_SUSPEND(0x00010003) -> PSCI_RET_INVALID_PARAMETERS (-2) ->
+ *      BugCheck 0xA0 (0xBEEF, 0x8003, 0xC4000001, 0xFFFFFFFE) on Modern Standby.
+ *   2) Collapsing CX without a Qualcomm PDC/RPMh PEP driver + SMMU save/restore
+ *      drops wake interrupts and SMMU context banks.
  *
  * Compile check: iasl -ve OpenPowerLpi.asl (0 Errors, 0 Warnings, 0 Remarks)
  */
@@ -30,11 +36,11 @@ DefinitionBlock ("OpenPowerLpi.aml", "SSDT", 2, "OPN855", "OPNLPI01", 0x00000001
                 {
                     10150,      /* MinResidency (us) — sm8550.dtsi cluster_sleep_1 */
                     7200,       /* WorstCaseWakeupLatency (2800 + 4400 us) */
-                    One,        /* Flags: Enabled */
-                    0x20,       /* ArchContextLostFlags: Timer/GIC */
+                    Zero,       /* Flags: Disabled (no PDC/RPMh PEP + SMMU save/restore) */
+                    0x20,       /* ArchContextLostFlags */
                     Zero,       /* ResidencyCounterFrequency */
                     Zero,       /* EnabledParentState */
-                    0x0000C300, /* EntryMethod OR'd with CLUS+CPU -> 0x4100C344 */
+                    0x0000C300, /* Disabled */
                     ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },
                     ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },
                     "platform.DRIPS"
@@ -56,11 +62,11 @@ DefinitionBlock ("OpenPowerLpi.aml", "SSDT", 2, "OPN855", "OPNLPI01", 0x00000001
                     {
                         9144,       /* MinResidency (us) — sm8550.dtsi cluster_sleep_0 */
                         3100,       /* WorstCaseWakeupLatency (750 + 2350 us) */
-                        One,        /* Flags: Enabled */
+                        Zero,       /* Flags: Disabled (avoid PSCI 0xA0 invalid state) */
                         Zero,       /* ArchContextLostFlags */
                         Zero,       /* ResidencyCounterFrequency */
-                        One,        /* EnabledParentState: bit 0 -> SYSM state 0 (DRIPS) */
-                        0x01000040, /* EntryMethod OR'd with CPU 0x40000004 -> 0x41000044 */
+                        Zero,       /* EnabledParentState: None */
+                        0x01000040, /* Disabled */
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },
                         "L3Cluster.C3"
@@ -81,7 +87,7 @@ DefinitionBlock ("OpenPowerLpi.aml", "SSDT", 2, "OPN855", "OPNLPI01", 0x00000001
                     },
                     Package ()
                     {
-                        6700, 1300, One, 0x01, Zero, One,
+                        6700, 1300, One, 0x01, Zero, Zero,
                         ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000040000004, 0x03,) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },
@@ -102,7 +108,7 @@ DefinitionBlock ("OpenPowerLpi.aml", "SSDT", 2, "OPN855", "OPNLPI01", 0x00000001
                     },
                     Package ()
                     {
-                        8136, 1900, One, 0x01, Zero, One,
+                        8136, 1900, One, 0x01, Zero, Zero,
                         ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000040000004, 0x03,) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },
@@ -123,7 +129,7 @@ DefinitionBlock ("OpenPowerLpi.aml", "SSDT", 2, "OPN855", "OPNLPI01", 0x00000001
                     },
                     Package ()
                     {
-                        7480, 1850, One, 0x01, Zero, One,
+                        7480, 1850, One, 0x01, Zero, Zero,
                         ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000040000004, 0x03,) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ,) },

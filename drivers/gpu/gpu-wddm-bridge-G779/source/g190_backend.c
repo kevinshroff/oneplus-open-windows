@@ -96,6 +96,8 @@ g190_status g190_begin_epoch(g190_backend *b,uint64_t expected,uint64_t stop,uin
     b->failure=G190_OK; b->pending_header=0; b->poll_count=0; b->block_count=0;
     b->startup_acked=0; b->startup_attempted=0; b->reset_released=0; b->resources_must_retain=1;
     b->stage=1;b->failure_stage=0;
+    b->preboot_begin_us=b->preboot_board_us=b->preboot_done_us=b->firmware_begin_us=0;
+    b->boot_checkpoint=G190_BOOT_NONE;
     /* Stopped initialization owns stale fault bits; do not mistake those for
      * a newly running-firmware fault before clearing them in this phase. */
     if (b->ops.cancelled(b->ops.cookie)) return fail(b,G190_CANCELLED);
@@ -107,12 +109,12 @@ g190_status g190_begin_epoch(g190_backend *b,uint64_t expected,uint64_t stop,uin
     if (v&1) return fail(b,G190_STATE);
     /* Distinct interrupt banks, both masked BEFORE queue reset/CM3 release.
      * Full W1C is exclusive stopped initialization, never an ISR action. */
-    if ((s=wr(b,G190_G2H_MASK,UINT32_MAX)) || (s=wr(b,G190_AO_MASK,UINT32_MAX)) ||
+    if ((s=wr(b,G190_G2H_MASK,UINT32_MAX)) || (s=wr(b,G190_AO_MASK,G190_AO_MASK_ALL)) ||
         (s=bar(b,G190_COMPLETE))) return s;
     if ((s=rd(b,G190_G2H_MASK,&v))) return s;
     if (v!=UINT32_MAX) return fail(b,G190_STATE);
     if ((s=rd(b,G190_AO_MASK,&v))) return s;
-    if (v!=UINT32_MAX) return fail(b,G190_STATE);
+    if (v!=G190_AO_MASK_ALL) return fail(b,G190_STATE);
     if ((s=wr(b,G190_G2H_CLEAR,UINT32_MAX)) || (s=wr(b,G190_AO_CLEAR,UINT32_MAX))) return s;
     for (unsigned i=0;i<G190_HFI_BYTES/4;++i) b->shared[i]=0;
     b->shared[1]=168; b->shared[2]=6; b->shared[3]=12; b->shared[4]=3; b->shared[5]=3;
@@ -179,6 +181,16 @@ static g190_status poll_register(g190_backend *b,uint64_t epoch,uint64_t begin,
     return fail(b,G190_TIMEOUT);
 }
 
+/* Each preboot checkpoint uses the existing complete current/fault/time
+ * checks. A synchronous board callback is joined, then its whole elapsed
+ * time is charged before any subsequent configuration/reset operation. */
+static g190_status preboot_deadline(g190_backend*b,uint64_t epoch,uint64_t begin,uint32_t checkpoint,uint64_t*sample){
+    b->boot_checkpoint=checkpoint;
+    g190_status s=deadline(b,epoch,begin,G190_PREBOOT_US);
+    if(sample&&(s==G190_OK||s==G190_TIMEOUT))*sample=b->last_us;
+    return s;
+}
+
 g190_status g190_boot_firmware(g190_backend *b,uint64_t epoch)
 {
     uint32_t v,version; uint64_t begin; g190_status s;
@@ -186,9 +198,12 @@ g190_status g190_boot_firmware(g190_backend *b,uint64_t epoch)
     if (epoch!=b->epoch) return G190_STALE_EPOCH;
     if (b->phase==G190_FAILED) return G190_POISONED;
     if (b->phase!=G190_LOADED) return G190_STATE;
-    b->stage=3;
+    b->stage=3;b->boot_checkpoint=G190_BOOT_PREBOOT_BEGIN;
+    b->preboot_begin_us=b->preboot_board_us=b->preboot_done_us=b->firmware_begin_us=0;
     if ((s=check(b,epoch)) || (s=stamp(b,&begin))) return s;
+    b->preboot_begin_us=begin;
     if (b->ops.configure_board_stopped(b->ops.cookie)) return fail(b,G190_IO);
+    if ((s=preboot_deadline(b,epoch,begin,G190_BOOT_BOARD_DONE,&b->preboot_board_us))) return s;
     if ((s=rd(b,G190_CM3_RESET,&v))) return s;
     if (v!=1) return fail(b,G190_STATE);
     if ((s=rd(b,G190_HFI_STATUS,&v))) return s;
@@ -196,25 +211,34 @@ g190_status g190_boot_firmware(g190_backend *b,uint64_t epoch)
     if ((s=rd(b,G190_G2H_MASK,&v))) return s;
     if (v!=UINT32_MAX) return fail(b,G190_STATE);
     if ((s=rd(b,G190_AO_MASK,&v))) return s;
-    if (v!=UINT32_MAX) return fail(b,G190_STATE);
+    if (v!=G190_AO_MASK_ALL) return fail(b,G190_STATE);
     if ((s=rd(b,G190_DTCM_VERSION,&version))) return s;
     b->firmware_version=version;
+    if ((s=preboot_deadline(b,epoch,begin,G190_BOOT_STATE_CHECKED,0))) return s;
     if ((s=wr(b,G190_FW_RESULT,0)) || (s=wr(b,G190_BOOT_CONFIG,2)) ||
         (s=wr(b,G190_HFI_QTBL_ADDR,b->iova)) || (s=wr(b,G190_HFI_QTBL_INFO,1)) ||
-        (s=bar(b,G190_COMPLETE)) || (s=deadline(b,epoch,begin,b->limits.boot_us))) return s;
+        (s=bar(b,G190_COMPLETE)) || (s=preboot_deadline(b,epoch,begin,G190_BOOT_CONFIG_POSTED,0))) return s;
     const uint32_t registers[]={G190_FW_RESULT,G190_BOOT_CONFIG,G190_HFI_QTBL_ADDR,G190_HFI_QTBL_INFO};
     const uint32_t values[]={0,2,b->iova,1};
     for(unsigned i=0;i<4;++i) {
         if ((s=rd(b,registers[i],&v))) return s;
         if (v!=values[i]) return fail(b,G190_STATE);
     }
-    if ((s=deadline(b,epoch,begin,b->limits.boot_us))) return s;
+    if ((s=preboot_deadline(b,epoch,begin,G190_BOOT_CONFIG_VERIFIED,&b->preboot_done_us))) return s;
+    /* Vendor register_config precedes device_start. Charge the final full
+     * ownership/time sample to preboot, then start the independent ready
+     * interval immediately before our actual CM3 reset-release attempt. */
+    if ((s=stamp(b,&begin))) return s;
+    b->preboot_done_us=begin;
+    if (begin<b->preboot_begin_us || begin-b->preboot_begin_us>=G190_PREBOOT_US) return fail(b,G190_TIMEOUT);
+    b->firmware_begin_us=begin;b->boot_checkpoint=G190_BOOT_RESET_BOUNDARY;
     b->reset_released=1; /* a failed write is indeterminate, never safe to free */
     b->stage=4;
     if ((s=wr(b,G190_CM3_RESET,0)) || (s=bar(b,G190_COMPLETE))) return s;
     uint32_t mask=version<=0x20010004?UINT32_MAX:0x1ff;
     uint32_t expected=version<=0x20010004?0xbabeface:0x100;
     if ((s=poll_register(b,epoch,begin,G190_FW_RESULT,mask,expected))) return s;
+    b->boot_checkpoint=G190_BOOT_READY;
     b->stage=5;b->phase=G190_FW_READY;return G190_OK;
 }
 g190_status g190_start_hfi(g190_backend *b,uint64_t epoch)
@@ -251,7 +275,7 @@ g190_status g190_submit(g190_backend *b,uint64_t epoch,uint32_t id,const uint32_
     if (b->phase==G190_FAILED) return G190_POISONED;
     if (b->phase!=G190_HFI_READY && b->phase!=G190_STARTUP_COMPLETE) return G190_STATE;
     if (b->pending_header) return G190_BUSY;
-    if (b->sequence>=4094) return fail(b,G190_SEQUENCE_EXHAUSTED); /* no ambiguous wrap/reuse */
+    if (b->sequence>=4094) b->sequence=1; /* pending_header==0 guarantees no in-flight wrap ambiguity */
     if ((s=check(b,epoch)) || (s=stamp(b,&now)) || (s=queue(b,0,&h,&data,&read,&write))) return s;
     uint32_t count=(uint32_t)words+1,padded=(count+3)&~3u;
     if (((read-write-1)&1023)<padded) return G190_NO_SPACE;

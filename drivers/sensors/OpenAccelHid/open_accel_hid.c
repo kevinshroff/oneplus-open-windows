@@ -249,6 +249,7 @@ static EVT_WDF_DRIVER_DEVICE_ADD AccelAdd;
 static EVT_WDF_OBJECT_CONTEXT_CLEANUP AccelCleanup;
 static EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT AccelIoInit;
 static EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND AccelIoSuspend;
+static EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART AccelIoRestart;
 static EVT_WDF_TIMER AccelPollTimer;
 static EVT_VHF_ASYNC_OPERATION AccelGetFeature;
 static EVT_VHF_ASYNC_OPERATION AccelSetFeature;
@@ -402,6 +403,16 @@ static NTSTATUS AccelIoSuspend(WDFDEVICE Dev) {
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AccelIoRestart(WDFDEVICE Dev) {
+    ACCEL_CTX *c = AccelCtx(Dev);
+    c->Stopping = FALSE;
+    if (c->Timer) {
+        ULONG ms = (c->ReportIntervalMs >= 20 && c->ReportIntervalMs <= 5000) ? c->ReportIntervalMs : ACCEL_POLL_MS;
+        WdfTimerStart(c->Timer, WDF_REL_TIMEOUT_IN_MS(ms));
+    }
+    return STATUS_SUCCESS;
+}
+
 static VOID AccelCleanup(WDFOBJECT Obj) {
     ACCEL_CTX *c = AccelCtx((WDFDEVICE)Obj);
     c->Stopping = TRUE;
@@ -421,6 +432,7 @@ static NTSTATUS AccelAdd(WDFDRIVER Drv, PWDFDEVICE_INIT Init) {
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDeviceSelfManagedIoInit    = AccelIoInit;
     pnp.EvtDeviceSelfManagedIoSuspend = AccelIoSuspend;
+    pnp.EvtDeviceSelfManagedIoRestart = AccelIoRestart;
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, ACCEL_CTX);
